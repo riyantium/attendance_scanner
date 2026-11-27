@@ -153,7 +153,145 @@ def classify_cells_gemini(crops: list, api_key: str,
     return all_results
 
 
-def _call_gemini(crops: list, api_key: str, retry: int) -> list | None:
+def _make_grid_image(crops_grid: dict) -> tuple[bytes, int, int]:
+    """Stitch a 2D matrix of cell crops (rows x cols) into a single labeled grid image.
+    crops_grid: dict mapping col_idx (1-based) -> list of crops (one per row)
+    Returns: (png_bytes, n_rows, n_cols)
+    """
+    col_keys = sorted(crops_grid.keys())
+    n_cols = len(col_keys)
+    n_rows = len(crops_grid[col_keys[0]]) if n_cols > 0 else 0
+
+    if n_rows == 0 or n_cols == 0:
+        return b"", 0, 0
+
+    cell_w, cell_h = 75, 45
+    label_w, header_h = 32, 24
+
+    # Create canvas
+    grid_w = label_w + n_cols * cell_w + (n_cols + 1) * 2
+    grid_h = header_h + n_rows * cell_h + (n_rows + 1) * 2
+    canvas = np.full((grid_h, grid_w, 3), 255, dtype=np.uint8)
+
+    # Draw Column Headers
+    for c_i, c_num in enumerate(col_keys):
+        x = label_w + c_i * (cell_w + 2) + 2
+        cv2.rectangle(canvas, (x, 0), (x + cell_w, header_h), (220, 220, 220), -1)
+        cv2.putText(canvas, f"C{c_num}", (x + cell_w // 4, header_h - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+    # Place crops
+    for r_i in range(n_rows):
+        y = header_h + r_i * (cell_h + 2) + 2
+        # Row label
+        cv2.rectangle(canvas, (0, y), (label_w, y + cell_h), (235, 235, 235), -1)
+        cv2.putText(canvas, f"R{r_i+1}", (3, y + cell_h // 2 + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 1, cv2.LINE_AA)
+
+        for c_i, c_num in enumerate(col_keys):
+            x = label_w + c_i * (cell_w + 2) + 2
+            crop = crops_grid[c_num][r_i]
+            if crop is not None and crop.size > 0:
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if crop.ndim == 3 else cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
+                resized = cv2.resize(rgb, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+            else:
+                resized = np.full((cell_h, cell_w, 3), 245, dtype=np.uint8)
+
+            canvas[y:y + cell_h, x:x + cell_w] = resized
+            cv2.rectangle(canvas, (x - 1, y - 1), (x + cell_w + 1, y + cell_h + 1), (0, 0, 0), 1)
+
+    ok, buf = cv2.imencode(".png", canvas)
+    if not ok:
+        raise RuntimeError("Could not encode grid image")
+    return buf.tobytes(), n_rows, n_cols
+
+
+_GRID_PROMPT = """\
+You are an expert OCR system reviewing an attendance sheet grid from an Indian college.
+The image contains a matrix of attendance cells:
+- Rows are student rows labeled R1, R2, R3...
+- Columns are lecture/experiment sessions labeled C1, C2, C3...
+
+Classify EVERY single cell as one of:
+- "P"     -> Student signature, initial, checkmark, tick, or handwritten ink mark.
+- "AB"    -> Handwritten absence mark such as 'AB', 'A.B', 'Ab', 'A'.
+- "BLANK" -> Cell is empty or has only faint smudge / printed boundary line.
+
+Rules:
+1. Signatures usually take up significant space in the cell.
+2. AB marks are small, concise letter marks.
+3. If unsure between P and AB, output AB.
+
+Output MUST be a pure JSON 2D dictionary mapping "R<row>" to an object of column statuses:
+{
+  "R1": {"C1": "P", "C2": "AB", ...},
+  "R2": {"C1": "P", "C2": "P", ...}
+}
+Return ONLY valid JSON.
+"""
+
+
+def classify_grid_gemini(crops_grid: dict, api_key: str, retry: int = 2) -> dict | None:
+    """Classify the entire table grid in a SINGLE Gemini 2.0 Flash API call.
+    crops_grid: {col_idx: [crop_row_0, crop_row_1, ...]}
+    Returns: {col_idx: [(status, conf), ...]} or None
+    """
+    if not _SDK_OK or not api_key:
+        return None
+
+    col_keys = sorted(crops_grid.keys())
+    if not col_keys:
+        return {}
+
+    n_rows = len(crops_grid[col_keys[0]])
+    grid_bytes, rows_cnt, cols_cnt = _make_grid_image(crops_grid)
+    if not grid_bytes:
+        return None
+
+    client = genai.Client(api_key=api_key)
+    prompt = _GRID_PROMPT + f"\nThere are exactly {rows_cnt} rows (R1 to R{rows_cnt}) and columns: {', '.join(f'C{c}' for c in col_keys)}."
+
+    for attempt in range(retry + 1):
+        try:
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=[
+                    types.Part.from_bytes(data=grid_bytes, mime_type="image/png"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    max_output_tokens=3000,
+                ),
+            )
+            raw = response.text or ""
+            raw = re.sub(r"```(?:json)?", "", raw).strip()
+            data = json.loads(raw)
+
+            # Reconstruct per-column lists
+            result_by_col = {c: [] for c in col_keys}
+            for r_i in range(1, n_rows + 1):
+                r_key = f"R{r_i}"
+                r_data = data.get(r_key, {})
+                for c_num in col_keys:
+                    c_key = f"C{c_num}"
+                    st_val = str(r_data.get(c_key, "BLANK")).upper().strip()
+                    if st_val not in ("P", "AB", "BLANK"):
+                        st_val = "BLANK"
+                    conf = 0.95 if st_val in ("P", "AB") else 0.85
+                    result_by_col[c_num].append((st_val, conf))
+
+            return result_by_col
+
+        except Exception as e:
+            err = str(e).lower()
+            if ("quota" in err or "rate" in err or "429" in err) and attempt < retry:
+                time.sleep(4 * (attempt + 1))
+                continue
+            return None
+
+    return None
+
     """Single Gemini API call for one chunk of crops."""
     strip_bytes = _make_strip(crops)
     n = len(crops)

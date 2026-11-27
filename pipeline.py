@@ -19,42 +19,48 @@ except ImportError:
 REVIEW_BELOW = 0.85      # default: anything under this confidence must be looked at by a human
 
 
-def scan_to_rows(img_bytes: bytes, expt: int, roster: pd.DataFrame, batch: str | None = None,
+def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch: str | None = None,
                  layout: str = "practical", review_below: float = REVIEW_BELOW,
                  start_key: str | None = None, gemini_api_key: str | None = None):
     """-> (ScanResult, review dataframe | None, info dict).
+    If expt is None, scans ALL columns at once.
     info keys: mode ('ocr'|'order'|'manual'), engine, margin, skips, classifier.
     """
     img = scanner.load_image(img_bytes)
-    res = scanner.scan_sheet(img, int(expt), 28 if layout == "practical" else None, layout)
+    res = scanner.scan_sheet(img, int(expt) if expt is not None else None,
+                             28 if layout == "practical" else None, layout)
     info = dict(mode="order", ocr_share=0.0, engine=scanner.ocr_engine(),
                 margin=None, skips=0, classifier="random_forest")
     if not res.n_rows_found:
         return res, None, info
 
-    # ------------------------------------------------------------------ Gemini Vision
-    gemini_results = None
+    # ------------------------------------------------------------------ Gemini Vision (All columns or single)
     if _GEMINI_MODULE and gemini_classifier.is_available(gemini_api_key):
-        # Extract raw BGR crops for each detected cell
         t = res.rectified
-        crops = []
-        for c in res.cells:
-            x0, ya, x1, yb = c.box
-            ix = int(0.04 * (x1 - x0))
-            iy = int(0.08 * (yb - ya))
-            crop = t[max(0, ya + iy): yb - iy, max(0, x0 + ix): x1 - ix]
-            crops.append(crop if crop.size > 0 else None)
+        crops_grid = {}
+        for c_idx, cell_list in res.all_columns.items():
+            col_crops = []
+            for c in cell_list:
+                x0, ya, x1, yb = c.box
+                ix, iy = int(0.04 * (x1 - x0)), int(0.08 * (yb - ya))
+                crop = t[max(0, ya + iy): yb - iy, max(0, x0 + ix): x1 - ix]
+                col_crops.append(crop if crop.size > 0 else None)
+            crops_grid[c_idx] = col_crops
 
-        gemini_results = gemini_classifier.classify_cells_gemini(crops, gemini_api_key)
-        if gemini_results is not None:
-            info["classifier"] = "gemini"
-            # Patch the ScanResult cells with Gemini's verdict
-            for i, (cell, (gstatus, gconf)) in enumerate(zip(res.cells, gemini_results)):
-                cell.status = gstatus
-                cell.confidence = gconf
+        gemini_grid = gemini_classifier.classify_grid_gemini(crops_grid, gemini_api_key)
+        if gemini_grid:
+            info["classifier"] = "gemini (all columns)"
+            for c_idx, results in gemini_grid.items():
+                if c_idx in res.all_columns:
+                    for cell, (gstatus, gconf) in zip(res.all_columns[c_idx], results):
+                        cell.status = gstatus
+                        cell.confidence = gconf
+            # Also patch res.cells
+            pri_col = expt if expt is not None else 1
+            res.cells = res.all_columns.get(pri_col, res.cells)
         else:
-            # Gemini call failed — fall back silently to RF results already in res.cells
-            info["classifier"] = "random_forest (gemini failed)"
+            info["classifier"] = "random_forest (gemini fallback)"
+
 
     # ------------------------------------------------------------------ Roll-number matching
     keys = list(roster["key"])

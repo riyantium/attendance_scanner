@@ -39,6 +39,7 @@ class ScanResult:
     debug: np.ndarray = None
     name_right: int = 0              # x where the printed Roll/Name columns end
     vt: tuple = (0.0, 0.0)           # column lean model: a column line at x leans dx/dy = vt[0] + vt[1]*x
+    all_columns: dict = field(default_factory=dict)  # col_idx (1-based) -> list of CellResult
 
 
 # ----------------------------------------------------------------------------- loading
@@ -737,8 +738,10 @@ def table_candidates(img):
     return out
 
 
-def scan_sheet(img, expt_no: int, n_students: int | None = None, layout: str = "practical") -> ScanResult:
-    """expt_no is 1-based (which lecture/experiment column to read).
+def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, layout: str = "practical") -> ScanResult:
+    """Scan attendance sheet table.
+    If expt_no is provided (1-based), res.cells holds that column.
+    If expt_no is None, res.all_columns holds all columns (1..n_expts), and res.cells defaults to column 1.
     layout 'practical': 5 x (Attd/Sign, Remark) column pairs.  'theory': 10 single date columns."""
     warnings = []
     best = None
@@ -767,57 +770,71 @@ def scan_sheet(img, expt_no: int, n_students: int | None = None, layout: str = "
     yh = _line_y(bands[0][0], 0.8 * Wt) - 0.5 * P             # height at which the column lines were measured
     xs = detect_columns(table, yh + 0.5 * P, P)
     n_expts = LAYOUTS.get(layout, 5)
-    if not 1 <= expt_no <= n_expts:
-        raise ValueError(f"column must be 1..{n_expts} for a {layout} sheet")
-    if layout == "theory":
-        x0, x1 = xs[expt_no - 1], xs[expt_no]
-    else:
-        x0, x1 = xs[2 * (expt_no - 1)], xs[2 * (expt_no - 1) + 1]
 
     def at(x, y):                                              # where a column line really is at height y
         return x + _lean(vt, x) * (y - yh)
 
     gray = cv2.cvtColor(table, cv2.COLOR_BGR2GRAY)
     paper = float(np.percentile(gray, 70))
-    cells, feats, crops = [], [], []
     dbg = table.copy()
-    for i, (top, bot) in enumerate(bands):
-        ym = (_line_y(top, (x0 + x1) / 2) + _line_y(bot, (x0 + x1) / 2)) / 2
-        cx0, cx1 = int(at(x0, ym)), int(at(x1, ym))
-        xcell = (cx0 + cx1) / 2
-        ya, yb = int(_line_y(top, xcell)), int(_line_y(bot, xcell))
-        ya, yb = max(0, ya), min(H, yb)
-        if yb - ya < 8 or cx1 - cx0 < 8 or cx0 < 0:
-            continue
-        ix, iy = int(0.06 * (cx1 - cx0)), int(0.14 * (yb - ya))
-        crop = table[ya + iy: yb - iy, cx0 + ix: cx1 - ix]
-        if crop.size == 0:
-            continue
-        st, conf, inkr, wf, rf = classify_cell(crop, paper)
-        feats.append(cell_features(crop, paper))
-        crops.append(crop)
-        nr = int(at(xs[0], ym))
-        xname = nr / 2
-        lb = (0, max(0, int(_line_y(top, xname))), nr, min(H, int(_line_y(bot, xname))))
-        cells.append(CellResult(i, st, conf, inkr, wf, rf, (cx0, ya, cx1, yb), left_box=lb))
-    # pass 2: per-sheet context (robust to pen / light), then literal "AB" text evidence
-    refine_with_sheet_context(cells, feats)
-    for c, crop in zip(cells, crops):
-        if c.status == BLANK:
-            continue
-        ab = ab_text_score(crop)
-        c.ab_text = ab
-        if ab >= 0.6:                      # the cell really says AB -> absent, with high confidence
-            c.status, c.confidence = ABSENT, max(c.confidence if c.status == ABSENT else 0.0, 0.5 + 0.5 * ab)
-    if len(cells) >= 10 and np.mean([c.status == BLANK for c in cells]) >= 0.9:
-        warnings.append("This column is almost completely empty - check that you picked the right column / sheet.")
-    for i, c in enumerate(cells):
-        x0_, ya_, x1_, yb_ = c.box
-        col = {PRESENT: (0, 170, 0), ABSENT: (0, 0, 220), BLANK: (150, 150, 150)}[c.status]
-        cv2.rectangle(dbg, (x0_, ya_), (x1_, yb_), col, 3)
-        cv2.putText(dbg, str(c.row + 1), (max(4, x0_ - 70), int((ya_ + yb_) / 2) + 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2, cv2.LINE_AA)
-    return ScanResult(table, len(bands), n_expts, cells, warnings, dbg, name_right=int(xs[0]), vt=vt)
+
+    # Determine which columns to scan
+    cols_to_scan = list(range(1, n_expts + 1)) if expt_no is None else [expt_no]
+
+    all_columns_res = {}
+    for c_idx in range(1, n_expts + 1):
+        if layout == "theory":
+            x0, x1 = xs[c_idx - 1], xs[c_idx]
+        else:
+            x0, x1 = xs[2 * (c_idx - 1)], xs[2 * (c_idx - 1) + 1]
+
+        col_cells, feats, crops = [], [], []
+        for i, (top, bot) in enumerate(bands):
+            ym = (_line_y(top, (x0 + x1) / 2) + _line_y(bot, (x0 + x1) / 2)) / 2
+            cx0, cx1 = int(at(x0, ym)), int(at(x1, ym))
+            xcell = (cx0 + cx1) / 2
+            ya, yb = int(_line_y(top, xcell)), int(_line_y(bot, xcell))
+            ya, yb = max(0, ya), min(H, yb)
+            if yb - ya < 8 or cx1 - cx0 < 8 or cx0 < 0:
+                continue
+            ix, iy = int(0.06 * (cx1 - cx0)), int(0.14 * (yb - ya))
+            crop = table[ya + iy: yb - iy, cx0 + ix: cx1 - ix]
+            if crop.size == 0:
+                continue
+            st, conf, inkr, wf, rf = classify_cell(crop, paper)
+            feats.append(cell_features(crop, paper))
+            crops.append(crop)
+            nr = int(at(xs[0], ym))
+            xname = nr / 2
+            lb = (0, max(0, int(_line_y(top, xname))), nr, min(H, int(_line_y(bot, xname))))
+            col_cells.append(CellResult(i, st, conf, inkr, wf, rf, (cx0, ya, cx1, yb), left_box=lb))
+
+        refine_with_sheet_context(col_cells, feats)
+        for c, crop in zip(col_cells, crops):
+            if c.status == BLANK:
+                continue
+            ab = ab_text_score(crop)
+            c.ab_text = ab
+            if ab >= 0.6:
+                c.status, c.confidence = ABSENT, max(c.confidence if c.status == ABSENT else 0.0, 0.5 + 0.5 * ab)
+
+        all_columns_res[c_idx] = col_cells
+
+    primary_col = expt_no if expt_no is not None else 1
+    selected_cells = all_columns_res.get(primary_col, [])
+
+    # Debug visualization for scanned columns
+    for c_idx in cols_to_scan:
+        for c in all_columns_res.get(c_idx, []):
+            x0_, ya_, x1_, yb_ = c.box
+            col = {PRESENT: (0, 170, 0), ABSENT: (0, 0, 220), BLANK: (150, 150, 150)}[c.status]
+            cv2.rectangle(dbg, (x0_, ya_), (x1_, yb_), col, 2)
+            if c_idx == 1:
+                cv2.putText(dbg, str(c.row + 1), (max(4, x0_ - 50), int((ya_ + yb_) / 2) + 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2, cv2.LINE_AA)
+
+    return ScanResult(table, len(bands), n_expts, selected_cells, warnings, dbg,
+                      name_right=int(xs[0]), vt=vt, all_columns=all_columns_res)
 
 
 # ----------------------------------------------------------------------------- built-in roll-number reader
