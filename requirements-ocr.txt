@@ -1,0 +1,5 @@
+# OPTIONAL - the app works without these (students are then matched in order from the "first student" you pick).
+# Install ONE of them; the app detects whichever is present:
+rapidocr-onnxruntime; python_version < "3.13"
+rapidocr>=2.0; python_version >= "3.13"
+onnxruntime; python_version >= "3.13"

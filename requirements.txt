@@ -1,0 +1,7 @@
+streamlit>=1.40
+opencv-python-headless
+numpy
+pandas
+pillow
+scikit-learn
+openpyxl

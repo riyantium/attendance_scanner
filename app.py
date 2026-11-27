@@ -1,0 +1,650 @@
+"""Attendance scanner - ERP module for faculty.
+
+Flow: 1) choose date / session / class (+ batch for practicals) and upload the signed sheet
+      2) scanner marks Present / Absent (AB or blank = absent)
+      3) faculty reviews every doubtful row (and can edit any row)
+      4) confirm -> download CSV (ERP import format)
+
+Run:  streamlit run app.py
+"""
+import base64
+import csv
+import datetime as dt
+import io
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+import pipeline
+import scanner
+
+try:
+    import openpyxl
+    from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    _XLSX = True
+except ImportError:
+    _XLSX = False
+
+ROOT = Path(__file__).parent
+st.set_page_config(page_title="Attendance Scanner", page_icon=str(ROOT / "assets" / "logo.png"), layout="wide")
+
+OPTIONS = ["Present", "Absent"]
+# ---- dropdown lists: edit these to add / rename courses and classes -------------------------------------------
+LECTURE_COURSES = ["PS&OOP", "OS", "DM"]
+PRACTICAL_COURSES = ["SRP Tutorial", "CE&IL", "PS&OOP LAB", "OSAL", "PCPD Tutorial"]
+CLASSES = ["AD-1", "AD-2", "AD-3"]          # students of each class come from roster.csv (column class_name)
+
+# --------------------------------------------------------------------------- theme (matches the ERP sign-in page)
+BLUE, INDIGO, ORANGE, LAVENDER = "#1867C0", "#292DC2", "#F39C12", "#F7F8FF"
+CSS = f"""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap');
+html, body, [class*="css"], .stApp {{ font-family: 'Roboto', sans-serif; }}
+.stApp {{ background: {LAVENDER}; }}
+#MainMenu, footer {{ visibility: hidden; }}
+.block-container {{ max-width: 1180px; padding-top: 1.6rem; }}
+
+.brand {{ text-align: center; margin: 0 0 .4rem; }}
+.brand img {{ width: 84px; height: 84px; }}
+.brand h1 {{ font-size: 1.9rem; font-weight: 700; color: {INDIGO}; margin: .5rem 0 0; letter-spacing: .2px; }}
+.brand h1 span {{ color: {ORANGE}; }}
+.brand p {{ color: #5b6078; margin: .2rem 0 0; font-size: .95rem; }}
+
+/* stepper */
+.steps {{ display: flex; justify-content: center; gap: .5rem; margin: 1rem 0 1.4rem; flex-wrap: wrap; }}
+.step {{ padding: .35rem .95rem; border-radius: 999px; border: 1.5px solid #c9cbe8; color: #6a6f8e; font-weight: 500; font-size: .85rem; background: #fff; }}
+.step.on {{ background: {BLUE}; border-color: {BLUE}; color: #fff; }}
+.step.done {{ border-color: {BLUE}; color: {BLUE}; }}
+
+/* inputs: white, rounded, thin grey-lavender border like the sign-in fields */
+div[data-baseweb="input"], div[data-baseweb="select"] > div, div[data-baseweb="base-input"] {{
+    border-radius: 8px !important; background: #fff !important; border-color: #b9bac0 !important; }}
+[data-testid="stFileUploaderDropzone"] {{ background: #fff; border: 1.5px dashed {BLUE}; border-radius: 12px; }}
+
+/* pill buttons, uppercase, like SIGN IN */
+.stButton > button, .stDownloadButton > button {{
+    border-radius: 999px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase;
+    padding: .65rem 1.6rem; border: 1.5px solid {BLUE}; color: {BLUE}; background: #fff; }}
+.stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {{
+    background: {BLUE}; color: #fff; box-shadow: 0 3px 8px rgba(24,103,192,.35); }}
+.stButton > button:disabled {{ opacity: .45; box-shadow: none; }}
+
+/* cards */
+div[data-testid="stVerticalBlockBorderWrapper"] {{ background: #fff; border-radius: 12px; border-color: #dfe1f3; }}
+[data-testid="stMetric"] {{ background: #fff; border: 1px solid #dfe1f3; border-radius: 12px; padding: .7rem 1rem; }}
+[data-testid="stMetricValue"] {{ color: {INDIGO}; font-weight: 700; }}
+.chip {{ display:inline-block; padding:.1rem .6rem; border-radius:999px; font-size:.78rem; font-weight:500; margin-right:.3rem; }}
+.chip.warn {{ background:#fff3dc; color:#a86500; }}
+.chip.ok {{ background:#e4f5e9; color:#1d7a3a; }}
+.chip.bad {{ background:#fde6e6; color:#b3261e; }}
+h2, h3 {{ color: {INDIGO}; }}
+[data-testid="stDataFrame"], [data-testid="stDataEditor"] {{ border-radius: 12px; }}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+
+def logo_b64() -> str:
+    return base64.b64encode((ROOT / "assets" / "logo.png").read_bytes()).decode()
+
+
+def header(stage_i: int):
+    st.markdown(f"""
+    <div class="brand">
+      <img src="data:image/png;base64,{logo_b64()}" />
+      <h1>Attendance <span>Scanner</span></h1>
+      <p>Marathwada Mitra Mandal College of Engineering · Faculty</p>
+    </div>""", unsafe_allow_html=True)
+    names = ["1 · Select & upload", "2 · Review", "3 · Export"]
+    html = "".join(f'<div class="step {"on" if i == stage_i else "done" if i < stage_i else ""}">{n}</div>'
+                   for i, n in enumerate(names))
+    st.markdown(f'<div class="steps">{html}</div>', unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- data
+@st.cache_data
+def load_roster():
+    r = pd.read_csv(ROOT / "roster.csv")
+    r["key"] = r["roll_no"].str[3:]                                   # B25AD1027 -> AD1027
+    if "class_name" not in r.columns:                                 # older roster files have no class column
+        r["class_name"] = CLASSES[0]
+    r["label"] = r["roll_no"] + " · " + r["name"].str.title()
+    return r
+
+
+def img_uri(rgb, height=44):
+    """Small inline image for a table cell."""
+    h, w = rgb.shape[:2]
+    if h < 2 or w < 2:
+        rgb = np.full((height, height, 3), 255, np.uint8)
+        h, w = rgb.shape[:2]
+    rgb = cv2.resize(rgb, (max(1, int(w * height / h)), height), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
+
+
+def crop_rgb(t, x0, y0, x1, y1):
+    H, W = t.shape[:2]
+    x0, x1, y0, y1 = max(0, int(x0)), min(W, int(x1)), max(0, int(y0)), min(H, int(y1))
+    return cv2.cvtColor(t[y0:y1, x0:x1], cv2.COLOR_BGR2RGB) if x1 > x0 and y1 > y0 else np.zeros((0, 0, 3), np.uint8)
+
+
+def row_strip(res, cell):
+    """Printed Roll No + Name stitched to this row's attendance cell (red divider) - kept for the zoomed check."""
+    t = res.rectified
+    x0, ya, x1, yb = cell.box
+    lx0, lya, lx1, lyb = cell.left_box or (0, ya, res.name_right, yb)      # rows can slope: use each side's own y
+    pad = int(0.2 * (yb - ya))
+    h = (yb - ya) + 2 * pad
+    def cut(x_a, x_b, y_a):
+        y0 = int(np.clip(y_a - pad, 0, max(0, t.shape[0] - h)))
+        return t[y0:y0 + h, x_a:x_b]
+    left, sig = cut(max(lx0, 0), max(lx1, 10), lya), cut(x0, x1, ya)
+    gap = np.full((left.shape[0], 8, 3), (0, 0, 255), np.uint8)
+    return cv2.cvtColor(np.hstack([left, gap, sig]), cv2.COLOR_BGR2RGB)
+
+
+def build_dashboard(res, df, roster, offset=0, page=1):
+    """One row per student on one sheet page. Index = offset + row number, so pages never collide."""
+    t = res.rectified
+    lab = roster.set_index("key")["label"]
+    rows, idx = [], []
+    for _, r in df.iterrows():
+        cell = next(c for c in res.cells if c.row == r.i)
+        x0, ya, x1, yb = cell.box
+        lx0, lya, lx1, lyb = cell.left_box or (0, ya, res.name_right, yb)
+        flagged = bool(r.reason)
+        rows.append({
+            "page": page,
+            "sr": int(r.i) + 1,
+            "sheet": img_uri(crop_rgb(t, lx0, lya, lx1, lyb)),
+            "student": lab.get(r.key) if r.key else None,
+            "cell": img_uri(crop_rgb(t, x0, ya, x1, yb)),
+            "scanner": f"{r.auto} · {r.conf:.0%}",
+            "check": r.reason if flagged else "confident",
+            "flagged": flagged,
+            "reviewed": not flagged,
+            "auto": r.auto,
+            "status": r.final,
+        })
+        idx.append(offset + int(r.i))
+    return pd.DataFrame(rows, index=idx)
+
+
+def build_output(full, meta, roster, extras) -> pd.DataFrame:
+    by_label = roster.set_index("label")
+    rows = []
+    for _, r in full.iterrows():
+        s = by_label.loc[r["student"]]
+        rows.append((s.roll_no, s["name"], r["status"]))
+    for label, status in extras.items():
+        s = by_label.loc[label]
+        rows.append((s.roll_no, s["name"], status))
+    out = pd.DataFrame([dict(date=str(meta["date"]), session=meta["session"], course=meta["course"],
+                             class_name=meta["class_name"], batch=meta["batch"] or "", lecture=meta["lecture"],
+                             roll_no=a, name=b, status="P" if c == "Present" else "A") for a, b, c in rows])
+    return out.sort_values("roll_no").reset_index(drop=True)
+
+
+def build_register(out: pd.DataFrame, all_sessions: list | None = None) -> pd.DataFrame:
+    """Convert long-format attendance rows into a traditional wide register.
+
+    Columns: Roll No | Name | <Date Session Lec> … | Total P | Total A | Attendance %
+    all_sessions: list of dicts with keys date/session/lecture/course (for multi-session registers).
+    If None, builds from whatever is in `out`.
+    """
+    students = out[["roll_no", "name"]].drop_duplicates().sort_values("roll_no").reset_index(drop=True)
+
+    # Build a column label per session column in `out`
+    def col_label(row):
+        d = pd.to_datetime(str(row["date"])).strftime("%d/%m")
+        sess = "L" if row["session"] == "Lecture" else "P"
+        return f"{d} {sess}{row['lecture']}"
+
+    out = out.copy()
+    out["_col"] = out.apply(col_label, axis=1)
+    pivot = out.pivot_table(index="roll_no", columns="_col", values="status", aggfunc="first")
+    pivot = pivot.reindex(sorted(pivot.columns), axis=1)   # sort columns chronologically
+
+    reg = students.merge(pivot.reset_index(), on="roll_no", how="left")
+    att_cols = [c for c in reg.columns if c not in ("roll_no", "name")]
+    reg["Total Present"] = (reg[att_cols] == "P").sum(axis=1)
+    reg["Total Absent"]  = (reg[att_cols] == "A").sum(axis=1)
+    total = reg["Total Present"] + reg["Total Absent"]
+    reg["Attendance %"] = (reg["Total Present"] / total.replace(0, np.nan) * 100).round(1).astype(str) + "%"
+    reg.columns.name = None
+    reg = reg.rename(columns={"roll_no": "Roll No", "name": "Name"})
+    return reg
+
+
+def build_register_xlsx(reg: pd.DataFrame, meta: dict) -> bytes:
+    """Return an .xlsx file of the register with colour-coded cells (green=P, red=A)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Attendance Register"
+
+    # --- colour palette
+    GREEN   = PatternFill("solid", fgColor="C6EFCE")
+    RED     = PatternFill("solid", fgColor="FFC7CE")
+    YELLOW  = PatternFill("solid", fgColor="FFEB9C")
+    HEADER  = PatternFill("solid", fgColor="1867C0")
+    hdr_fnt = Font(bold=True, color="FFFFFF", size=11)
+    bold    = Font(bold=True, size=10)
+    thin    = Side(style="thin", color="B0B0B0")
+    border  = Border(left=thin, right=thin, top=thin, bottom=thin)
+    centre  = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # --- title row
+    n_cols = len(reg.columns)
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_cols)
+    title = ws.cell(1, 1,
+        f"Attendance Register — {meta['course']} · {meta['class_name']}"
+        + (f" · Batch {meta['batch']}" if meta.get("batch") else ""))
+    title.font = Font(bold=True, size=13, color="1867C0")
+    title.alignment = centre
+
+    # --- sub-title
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=n_cols)
+    sub = ws.cell(2, 1, f"Generated: {dt.date.today().strftime('%d %b %Y')}   "
+                        f"Session: {meta['session']}   Column: {meta['lecture']}")
+    sub.font = Font(italic=True, size=10, color="444444")
+    sub.alignment = centre
+
+    # --- header row (row 3)
+    for ci, col in enumerate(reg.columns, 1):
+        c = ws.cell(3, ci, col)
+        c.fill = HEADER; c.font = hdr_fnt; c.alignment = centre; c.border = border
+
+    # --- data rows
+    att_cols = {c for c in reg.columns if c not in ("Roll No", "Name", "Total Present", "Total Absent", "Attendance %")}
+    for ri, row in reg.iterrows():
+        for ci, col in enumerate(reg.columns, 1):
+            val = row[col]
+            c = ws.cell(ri + 4, ci, val)
+            c.alignment = centre; c.border = border; c.font = Font(size=10)
+            if col in att_cols:
+                if val == "P":   c.fill = GREEN
+                elif val == "A": c.fill = RED
+            elif col in ("Total Present", "Total Absent"):
+                c.font = bold
+            elif col == "Attendance %":
+                try:
+                    pct = float(str(val).replace("%", ""))
+                    c.fill = GREEN if pct >= 75 else YELLOW if pct >= 60 else RED
+                    c.font = bold
+                except ValueError:
+                    pass
+
+    # --- column widths
+    ws.column_dimensions["A"].width = 14   # Roll No
+    ws.column_dimensions["B"].width = 28   # Name
+    for ci in range(3, n_cols + 1):
+        col_name = reg.columns[ci - 1]
+        if col_name in ("Total Present", "Total Absent", "Attendance %"):
+            ws.column_dimensions[get_column_letter(ci)].width = 14
+        else:
+            ws.column_dimensions[get_column_letter(ci)].width = 10
+    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[2].height = 16
+    ws.row_dimensions[3].height = 32
+    ws.freeze_panes = "C4"      # freeze Roll No + Name columns and header rows
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def csv_name(meta, suffix=""):
+    b = f"_{meta['batch']}" if meta["batch"] else ""
+    return f"attendance_{meta['course']}_{meta['class_name'].replace(' · ', '-')}{b}_L{meta['lecture']}_{meta['date']}{suffix}.csv"
+
+
+def editor(df, key, **kw):
+    """st.data_editor across Streamlit versions (width / row_height arguments differ)."""
+    for extra in ({"width": "stretch", "row_height": 46}, {"use_container_width": True, "row_height": 46},
+                  {"use_container_width": True}, {}):
+        try:
+            return st.data_editor(df, key=key, **kw, **extra)
+        except TypeError:
+            continue
+    raise RuntimeError("st.data_editor failed")
+
+
+# --------------------------------------------------------------------------- state
+for k, v in {"stage": "setup", "scan": None, "full": None, "meta": None, "extras": {}, "ver": 0,
+             "dash_key": None, "dash_base": None, "info": None}.items():
+    st.session_state.setdefault(k, v)
+
+
+def reset():
+    for k in [k for k in st.session_state if k.startswith(("dash_", "ex_"))]:
+        del st.session_state[k]
+    st.session_state.update(stage="setup", scan=None, full=None, meta=None, extras={}, ver=0,
+                            dash_key=None, dash_base=None, info=None)
+
+
+roster = load_roster()
+stage_i = ["setup", "review", "done"].index(st.session_state.stage)
+header(stage_i)
+
+# =========================================================================== STAGE 1: select & upload
+if st.session_state.stage == "setup":
+    with st.container(border=True):
+        session = st.radio("Session type", ["Lecture", "Practical"], horizontal=True,
+                           help="Lecture = theory sheet (10 date columns). Practical = practical sheet (5 Expt columns).")
+        layout = "theory" if session == "Lecture" else "practical"
+        n_cols = scanner.LAYOUTS[layout]
+        c1, c2, c3 = st.columns(3)
+        date = c1.date_input("Date", dt.date.today(), format="DD/MM/YYYY")
+        course = c2.selectbox("Course / subject", LECTURE_COURSES if session == "Lecture" else PRACTICAL_COURSES,
+                              key=f"course_{session}")
+        lecture = c3.selectbox("Column on the sheet" + (" (date 1-10, left to right)" if layout == "theory"
+                                                         else " (Expt 1-5, left to right)"),
+                               list(range(1, n_cols + 1)),
+                               help="Which attendance column to read from each sheet.")
+        d1, d2, d3 = st.columns(3)
+        class_name = d1.selectbox("Class", CLASSES)
+        batch = None
+        in_class = roster[roster["class_name"] == class_name]
+        if in_class.empty:
+            st.warning(f"No students are listed for **{class_name}** in roster.csv yet. Add its students "
+                       "(columns: class_name, batch, roll_no, name) and reload this page.")
+            st.stop()
+        if session == "Practical":
+            batch = d2.selectbox("Batch", sorted(in_class["batch"].unique()))
+        else:
+            d2.text_input("Batch", "All batches", disabled=True)
+        strict = d3.selectbox("Review strictness", ["Balanced (recommended)", "Strict - review more rows",
+                                                    "Fast - review fewer rows"],
+                              help="Rows the scanner is less sure about than this are marked for checking. "
+                                   "Stricter = more rows to check, fewer undetected mistakes.")
+        review_below = {"Balanced (recommended)": 0.85, "Strict - review more rows": 0.92,
+                        "Fast - review fewer rows": 0.75}[strict]
+        if scanner._digit_model() is not None:
+            st.caption("Roll numbers are **read from each sheet automatically**, so pages can be uploaded in any order.")
+        else:
+            eng = scanner.ocr_engine()
+            st.caption(f"Roll-number reader: **{eng}**" if eng else "No roll-number reader available.")
+
+    files = st.file_uploader("Photos of the attendance sheet - add **every page** for this class",
+                             type=["jpg", "jpeg", "png"], accept_multiple_files=True,
+                             help="A class is usually too big for one sheet. Select all the pages together (or add "
+                                  "them one by one). Use the phone camera (not a screenshot), whole table in frame.")
+    if files:
+        thumbs = st.columns(min(4, len(files)))
+        for k, f in enumerate(files):
+            thumbs[k % len(thumbs)].image(f, caption=f"Page {k + 1}: {getattr(f, 'name', '')}", width="stretch")
+        st.info(f"Reading **{len(files)} {session.lower()} sheet page(s)** ({n_cols} attendance columns each). "
+                "A student is marked **Absent** when the cell has an **AB** mark in any ink, or is left **blank**; "
+                "otherwise Present. You will review every student before anything is saved.")
+        if st.button(f"Scan & auto-mark {len(files)} page(s)" if len(files) > 1 else "Scan & auto-mark", type="primary"):
+            pages, failed, frames, offset = [], [], [], 0
+            for f in files:
+                name = getattr(f, "name", "page")
+                with st.spinner(f"Scanning {name} ..."):
+                    res, df, info = pipeline.scan_to_rows(f.getvalue(), int(lecture), in_class, batch, layout=layout,
+                                                          review_below=review_below)
+                if df is None:
+                    failed.append((name, " ".join(res.warnings) or "Couldn't find the attendance table in this photo."))
+                    continue
+                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1))
+                pages.append(dict(res=res, info=info, name=name, offset=offset, n=len(df)))
+                offset += len(df)
+            if not frames:
+                for name, msg in failed:
+                    st.error(f"**{name}**: {msg}")
+            else:
+                st.session_state.scan = dict(pages=pages, failed=failed)
+                st.session_state.full = pd.concat(frames)
+                st.session_state.meta = dict(session=session, course=course, class_name=class_name,
+                                             batch=batch, lecture=lecture, date=date, layout=layout)
+                st.session_state.ver += 1
+                st.session_state.stage = "review"
+                st.rerun()
+
+# =========================================================================== STAGE 2: review dashboard
+elif st.session_state.stage == "review":
+    pages, failed = st.session_state.scan["pages"], st.session_state.scan["failed"]
+    full, meta = st.session_state.full, st.session_state.meta
+    multi = len(pages) > 1
+    b = f" · Batch {meta['batch']}" if meta["batch"] else ""
+    st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · Column {meta['lecture']} · {meta['date']:%d %b %Y}")
+    for name, msg in failed:
+        st.error(f"**{name}** could not be read and is **not included** - {msg}")
+    ok_pages = 0
+    for k, p in enumerate(pages, 1):
+        tag = f"**Page {k} ({p['name']})**: " if multi else ""
+        for w in p["res"].warnings:
+            st.warning(tag + w)
+        mode = p["info"]["mode"]
+        if mode == "ocr":
+            ok_pages += 1
+            if p["info"].get("skips"):
+                st.info(f"{tag}{p['info']['skips']} gap(s) in the roll numbering were found (a student missing from the "
+                        "list) - rows next to a gap are marked for checking.")
+        elif mode == "order":
+            st.warning(f"{tag}The printed roll numbers couldn't be read, so students were matched **in order from the "
+                       f"first student of batch {meta['batch']}**. Compare *Printed on sheet* with *Student* on every row "
+                       "and fix any that differ (dropdown). A sharper, flatter photo usually fixes this.")
+        else:
+            st.error(f"{tag}The printed roll numbers couldn't be read, so **no student could be assigned**. Choose the "
+                     "student on every row of this page (dropdown), or retake the photo flat and well lit.")
+    if ok_pages == len(pages):
+        st.success("Students identified from the **printed roll numbers** on " +
+                   (f"all {len(pages)} pages." if multi else "the sheet."))
+    if meta["batch"]:                                     # the sheet should belong to the batch that was selected
+        blab = roster.set_index("label")["batch"]
+        got = [blab.get(x) for x in full["student"].dropna()]
+        if got:
+            top = max(set(got), key=got.count)
+            if top != meta["batch"]:
+                st.warning(f"You selected **batch {meta['batch']}**, but the roll numbers printed on the sheet belong to "
+                           f"**batch {top}**. The students below follow the sheet. Start over if you picked the wrong batch.")
+
+    # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
+    summary = st.container()
+
+    # ---- toolbar
+    t1, t2, t3 = st.columns([2.8, 1.3, 1.3])
+    view = t1.radio("Show", ["All students", "Needs checking", "Absent", "Present"], horizontal=True,
+                    label_visibility="collapsed")
+    if t2.button("✓ Mark flagged reviewed"):
+        full.loc[full["flagged"], "reviewed"] = True
+        st.session_state.ver += 1
+        st.rerun()
+    if t3.button("↺ Undo my edits"):
+        full["status"] = full["auto"]
+        full["reviewed"] = ~full["flagged"]
+        st.session_state.ver += 1
+        st.rerun()
+
+    # ---- dashboard (the editor is fed a *fixed* base per view so edits are never lost between reruns)
+    dkey = f"dash_{st.session_state.ver}_{view}"
+    if st.session_state.dash_key != dkey:
+        sel = {"All students": np.ones(len(full), bool),
+               "Needs checking": full["flagged"].values,
+               "Absent": (full["status"] == "Absent").values,
+               "Present": (full["status"] == "Present").values}[view]
+        st.session_state.dash_key = dkey
+        st.session_state.dash_base = full[sel].copy()
+    base = st.session_state.dash_base
+    cols = (["page"] if multi else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
+    edited = editor(
+        base[cols], dkey, hide_index=True, num_rows="fixed", column_order=cols,
+        disabled=["page", "sr", "sheet", "cell", "scanner", "check"],
+        column_config={
+            "page": st.column_config.NumberColumn("Page", width="small"),
+            "sr": st.column_config.NumberColumn("#", width="small"),
+            "sheet": st.column_config.ImageColumn("Printed on sheet", width="large"),
+            "student": st.column_config.SelectboxColumn("Student (change if wrong)", options=list(roster["label"]),
+                                                        width="large"),
+            "cell": st.column_config.ImageColumn("Marked cell", width="medium"),
+            "scanner": st.column_config.TextColumn("Scanner read", width="small"),
+            "check": st.column_config.TextColumn("Check", width="medium"),
+            "reviewed": st.column_config.CheckboxColumn("Reviewed ✓", width="small"),
+            "status": st.column_config.SelectboxColumn("Status  ◀ edit here", options=["Present", "Absent"],
+                                                       required=True, width="small"),
+        })
+    for c in ("student", "status", "reviewed"):                  # write the faculty's edits back to the full table
+        full.loc[edited.index, c] = edited[c].values
+    st.session_state.full = full
+    n_pend = int((full["flagged"] & ~full["reviewed"]).sum())
+    with summary:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Students", len(full))
+        m2.metric("Present", int((full["status"] == "Present").sum()))
+        m3.metric("Absent", int((full["status"] == "Absent").sum()))
+        m4.metric("Still to check", n_pend)
+        if n_pend:
+            st.warning(f"{n_pend} row(s) were doubtful (see the **Check** column). Look at the *Marked cell*, correct "
+                       "**Status** if needed, and tick **Reviewed**.")
+        else:
+            st.success("Nothing left to check - you can confirm.")
+    st.caption("Click a **Status** cell to switch Present / Absent. Click a column header to sort. "
+               "Doubtful rows are listed in **Needs checking**.")
+
+    with st.expander("Full sheet(s) as scanned (green = present, red = absent, grey = blank)"):
+        for k, p in enumerate(pages, 1):
+            st.image(cv2.cvtColor(p["res"].debug, cv2.COLOR_BGR2RGB), caption=f"Page {k}: {p['name']}", width="stretch")
+
+    with st.expander("Students not on the printed list (e.g. written by hand)"):
+        used = set(full["student"].dropna())
+        extra = st.multiselect("Add students", [x for x in roster["label"] if x not in used])
+        st.session_state.extras = {x: st.radio(x, ["Present", "Absent"], key=f"ex_{x}", horizontal=True) for x in extra}
+
+    # ---- confirm
+    dupes = full[full["student"].notna() & full.duplicated("student", keep=False)]
+    unassigned = full["student"].isna()
+    st.divider()
+    if len(dupes):
+        st.error("The same student is on more than one row: " + ", ".join(sorted(set(dupes["student"]))) +
+                 ". Change the Student of one of them.")
+    if unassigned.any():
+        st.error(f"{int(unassigned.sum())} row(s) have no student chosen.")
+    blocked = bool(len(dupes) or unassigned.any() or n_pend)
+    if n_pend:
+        st.caption(f"Tick **Reviewed** on the {n_pend} remaining doubtful row(s) to enable Confirm.")
+    b1, b2, b3, _ = st.columns([1.3, 1.3, 1.3, 2])
+    if b1.button("✓ Confirm attendance", type="primary", disabled=blocked):
+        st.session_state.stage = "done"
+        st.rerun()
+    if not blocked:
+        b2.download_button("⬇ Draft CSV", build_output(full, meta, roster, st.session_state.extras)
+                           .to_csv(index=False).encode(), file_name=csv_name(meta, "_DRAFT"), mime="text/csv")
+    if b3.button("↩ Start over"):
+        reset()
+        st.rerun()
+
+# =========================================================================== STAGE 3: export
+else:
+    full, meta, pages = st.session_state.full, st.session_state.meta, st.session_state.scan["pages"]
+    changed = full[full["status"] != full["auto"]]
+    out = build_output(full, meta, roster, st.session_state.extras)
+    n_p, n_a = int((out.status == "P").sum()), int((out.status == "A").sum())
+    st.success(f"Attendance confirmed: {n_p} present, {n_a} absent. You corrected {len(changed)} row(s) the scanner got wrong.")
+
+    # ---- Register (wide format) ------------------------------------------------
+    reg = build_register(out)
+    att_cols = [c for c in reg.columns if c not in ("Roll No", "Name", "Total Present", "Total Absent", "Attendance %")]
+
+    st.subheader("📋 Attendance Register")
+    st.caption("Traditional register view — green = Present, red = Absent. "
+               "Each scan adds one column; cumulative totals and % update automatically.")
+
+    def _style_register(df):
+        styles = pd.DataFrame("", index=df.index, columns=df.columns)
+        for col in att_cols:
+            if col in df.columns:
+                styles[col] = df[col].map(
+                    lambda v: "background-color:#C6EFCE;color:#276221" if v == "P"
+                              else ("background-color:#FFC7CE;color:#9C0006" if v == "A" else ""))
+        if "Attendance %" in df.columns:
+            styles["Attendance %"] = df["Attendance %"].map(lambda v: (
+                "background-color:#C6EFCE;font-weight:bold" if str(v).replace("%","").replace(".","").isdigit() and float(str(v).replace("%","")) >= 75
+                else ("background-color:#FFEB9C;font-weight:bold" if str(v).replace("%","").replace(".","").isdigit() and float(str(v).replace("%","")) >= 60
+                      else "background-color:#FFC7CE;font-weight:bold")))
+        for col in ("Total Present", "Total Absent"):
+            if col in df.columns:
+                styles[col] = "font-weight:bold"
+        return styles
+
+    st.dataframe(reg.style.apply(_style_register, axis=None), use_container_width=True, hide_index=True)
+
+    # ---- Download buttons -------------------------------------------------------
+    st.subheader("⬇ Download")
+    d1, d2, d3 = st.columns(3)
+
+    # 1. Colour-coded Excel register (wide)
+    if _XLSX:
+        xlsx_bytes = build_register_xlsx(reg, meta)
+        d1.download_button("📊 Excel Register (.xlsx)",
+                           xlsx_bytes,
+                           file_name=csv_name(meta, "_register") .replace(".csv", ".xlsx"),
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           type="primary",
+                           help="Colour-coded wide register: one column per lecture, green=P, red=A, % summary")
+    else:
+        d1.warning("Install `openpyxl` for the coloured Excel file: `pip install openpyxl`")
+
+    # 2. Wide register CSV
+    d2.download_button("📋 Register CSV (wide)",
+                       reg.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=csv_name(meta, "_register"),
+                       mime="text/csv",
+                       help="Same wide register layout, plain CSV (opens in Excel without colours)")
+
+    # 3. Raw long-format CSV (original, for ERP import)
+    d3.download_button("📄 Raw CSV (ERP import)",
+                       out.to_csv(index=False).encode(),
+                       file_name=csv_name(meta),
+                       mime="text/csv",
+                       help="Original long format: one row per student per session — use this for ERP bulk import")
+
+    st.divider()
+
+    # Corrections become training data (python train.py --feedback)
+    if st.button("Save my reviewed rows to improve the scanner"):
+        fb = ROOT / "feedback.csv"
+        new = not fb.exists()
+        lab_key = roster.set_index("label")["key"]
+        with open(fb, "a", newline="") as fh:
+            wr = csv.writer(fh)
+            if new:
+                wr.writerow(scanner.FEATURE_NAMES + ["label"])
+            for p in pages:
+                res = p["res"]
+                t = res.rectified
+                paper = float(np.percentile(cv2.cvtColor(t, cv2.COLOR_BGR2GRAY), 70))
+                for cell in res.cells:
+                    gi = p["offset"] + cell.row
+                    if gi not in full.index:
+                        continue
+                    x0, ya, x1, yb = cell.box
+                    ix, iy = int(.06 * (x1 - x0)), int(.14 * (yb - ya))
+                    f, ink, *_ = scanner.cell_features(t[ya + iy:yb - iy, x0 + ix:x1 - ix], paper)
+                    if ink >= 0.02:
+                        wr.writerow(list(f) + ["P" if full.loc[gi, "status"] == "Present" else "AB"])
+                keys_rows = [lab_key.get(full.loc[p["offset"] + c.row, "student"]) if p["offset"] + c.row in full.index else None
+                             for c in res.cells]
+                Xd, yd = scanner.digit_training_samples(res, keys_rows)
+                if len(yd):
+                    fbd = ROOT / "feedback_digits.npz"
+                    if fbd.exists():
+                        z = np.load(fbd)
+                        Xd, yd = np.vstack([z["X"], Xd]), np.concatenate([z["y"], yd])
+                    np.savez_compressed(fbd, X=Xd, y=yd)
+        st.toast("Saved. Retrain with: python train.py --feedback  and  python train_digits.py")
+
+    st.caption("Deployment note: replace the CSV download with the ERP's bulk-upload / import API.")
+    c1, c2, _ = st.columns([1.2, 1.2, 4])
+    if c1.button("↩ Back to review"):
+        st.session_state.ver += 1
+        st.session_state.stage = "review"
+        st.rerun()
+    if c2.button("Scan another sheet"):
+        reset()
+        st.rerun()
