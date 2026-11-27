@@ -341,9 +341,20 @@ def editor(df, key, **kw):
     raise RuntimeError("st.data_editor failed")
 
 
+import os
+
 # --------------------------------------------------------------------------- state
+# Auto-load Gemini API key from st.secrets or environment variable
+default_key = ""
+try:
+    default_key = st.secrets.get("GEMINI_API_KEY", "")
+except Exception:
+    default_key = ""
+if not default_key:
+    default_key = os.environ.get("GEMINI_API_KEY", "")
+
 for k, v in {"stage": "setup", "scan": None, "full": None, "meta": None, "extras": {}, "ver": 0,
-             "dash_key": None, "dash_base": None, "info": None, "gemini_key": ""}.items():
+             "dash_key": None, "dash_base": None, "info": None, "gemini_key": default_key}.items():
     st.session_state.setdefault(k, v)
 
 
@@ -397,22 +408,18 @@ if st.session_state.stage == "setup":
             eng = scanner.ocr_engine()
             st.caption(f"Roll-number reader: **{eng}**" if eng else "No roll-number reader available.")
 
-    # ---- Gemini API key (optional, improves cell classification accuracy) ----
-    with st.expander("🤖 Gemini AI — improved accuracy (optional, free tier)", expanded=not st.session_state.gemini_key):
-        st.markdown(
-            "Paste your **free** Gemini API key to use Gemini Vision for classifying attendance cells.  \n"
-            "Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) — no credit card needed.  \n"
-            "**Free tier:** 1,500 requests/day · 15/min — more than enough for a full class."
-        )
-        gkey = st.text_input("Gemini API Key", value=st.session_state.gemini_key,
-                             type="password", placeholder="AIza...",
-                             help="Stored only in this browser session, never saved to disk.")
-        if gkey != st.session_state.gemini_key:
-            st.session_state.gemini_key = gkey
-        if st.session_state.gemini_key:
-            st.success("✅ Gemini key set — cells will be classified by Gemini Vision (1 API call per sheet page).")
+    # ---- Gemini API key configuration ----
+    has_secret_key = bool(default_key)
+    with st.expander("🤖 Gemini AI Vision Status", expanded=not has_secret_key and not st.session_state.gemini_key):
+        if has_secret_key or st.session_state.gemini_key:
+            st.success("✅ **Gemini Vision Active** (Loaded automatically from secrets/config).")
+            st.caption("1 API call per sheet page · Full grid reading active.")
         else:
-            st.info("No key set — using the built-in Random Forest model (87–93% accuracy).")
+            st.info("No Gemini key detected in `secrets.toml`. Enter manually or use built-in Random Forest.")
+            gkey = st.text_input("Gemini API Key (optional)", value="", type="password", placeholder="AIza...")
+            if gkey:
+                st.session_state.gemini_key = gkey
+                st.rerun()
 
     files = st.file_uploader("Photos of the attendance sheet - add **every page** for this class",
                              type=["jpg", "jpeg", "png"], accept_multiple_files=True,
