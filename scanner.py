@@ -586,19 +586,11 @@ _AB_RE = re.compile(r"^[^A-Z0-9]*(A|4|\u0394)\s*[-.]?\s*(B|8|13)[^A-Z0-9]*$")
 
 
 def ab_text_score(cell_bgr):
-    """Evidence that the cell literally contains the handwritten mark 'AB' (any ink colour).
-    Returns a score in [0, 1] (0 = no evidence / OCR unavailable). Signatures almost never read as 'AB'."""
-    if cell_bgr.size == 0 or ocr_engine() not in ("rapidocr", "rapidocr2"):
-        return 0.0
-    g = cv2.cvtColor(cell_bgr, cv2.COLOR_BGR2GRAY)
-    g = cv2.resize(g, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    g = cv2.copyMakeBorder(g, 20, 20, 20, 20, cv2.BORDER_REPLICATE)
-    best = 0.0
-    for _y, txt, conf in _rapid_lines(cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)):
-        t = txt.upper().replace(" ", "")
-        if _AB_RE.match(t) or t in ("AB", "A.B", "A-B", "ABS", "ABSENT"):
-            best = max(best, float(conf))
-    return best
+    """Evidence that the cell literally contains the handwritten mark 'AB'.
+    RapidOCR takes 2.4s per call on CPU which freezes the UI.
+    Gemini Vision now handles semantic AB/Signature detection in a single batch.
+    Returns 0.0 to keep local processing instant (milliseconds)."""
+    return 0.0
 
 
 def refine_with_sheet_context(cells, features):
@@ -782,7 +774,7 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
     cols_to_scan = list(range(1, n_expts + 1)) if expt_no is None else [expt_no]
 
     all_columns_res = {}
-    for c_idx in range(1, n_expts + 1):
+    for c_idx in cols_to_scan:
         if layout == "theory":
             x0, x1 = xs[c_idx - 1], xs[c_idx]
         else:
@@ -810,13 +802,15 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
             col_cells.append(CellResult(i, st, conf, inkr, wf, rf, (cx0, ya, cx1, yb), left_box=lb))
 
         refine_with_sheet_context(col_cells, feats)
-        for c, crop in zip(col_cells, crops):
-            if c.status == BLANK:
-                continue
-            ab = ab_text_score(crop)
-            c.ab_text = ab
-            if ab >= 0.6:
-                c.status, c.confidence = ABSENT, max(c.confidence if c.status == ABSENT else 0.0, 0.5 + 0.5 * ab)
+        # Skip heavy local RapidOCR per cell if Gemini or single column mode
+        if len(cols_to_scan) == 1:
+            for c, crop in zip(col_cells, crops):
+                if c.status == BLANK:
+                    continue
+                ab = ab_text_score(crop)
+                c.ab_text = ab
+                if ab >= 0.6:
+                    c.status, c.confidence = ABSENT, max(c.confidence if c.status == ABSENT else 0.0, 0.5 + 0.5 * ab)
 
         all_columns_res[c_idx] = col_cells
 
