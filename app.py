@@ -316,7 +316,7 @@ def editor(df, key, **kw):
 
 # --------------------------------------------------------------------------- state
 for k, v in {"stage": "setup", "scan": None, "full": None, "meta": None, "extras": {}, "ver": 0,
-             "dash_key": None, "dash_base": None, "info": None}.items():
+             "dash_key": None, "dash_base": None, "info": None, "gemini_key": ""}.items():
     st.session_state.setdefault(k, v)
 
 
@@ -370,6 +370,23 @@ if st.session_state.stage == "setup":
             eng = scanner.ocr_engine()
             st.caption(f"Roll-number reader: **{eng}**" if eng else "No roll-number reader available.")
 
+    # ---- Gemini API key (optional, improves cell classification accuracy) ----
+    with st.expander("🤖 Gemini AI — improved accuracy (optional, free tier)", expanded=not st.session_state.gemini_key):
+        st.markdown(
+            "Paste your **free** Gemini API key to use Gemini Vision for classifying attendance cells.  \n"
+            "Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) — no credit card needed.  \n"
+            "**Free tier:** 1,500 requests/day · 15/min — more than enough for a full class."
+        )
+        gkey = st.text_input("Gemini API Key", value=st.session_state.gemini_key,
+                             type="password", placeholder="AIza...",
+                             help="Stored only in this browser session, never saved to disk.")
+        if gkey != st.session_state.gemini_key:
+            st.session_state.gemini_key = gkey
+        if st.session_state.gemini_key:
+            st.success("✅ Gemini key set — cells will be classified by Gemini Vision (1 API call per sheet page).")
+        else:
+            st.info("No key set — using the built-in Random Forest model (87–93% accuracy).")
+
     files = st.file_uploader("Photos of the attendance sheet - add **every page** for this class",
                              type=["jpg", "jpeg", "png"], accept_multiple_files=True,
                              help="A class is usually too big for one sheet. Select all the pages together (or add "
@@ -385,9 +402,10 @@ if st.session_state.stage == "setup":
             pages, failed, frames, offset = [], [], [], 0
             for f in files:
                 name = getattr(f, "name", "page")
-                with st.spinner(f"Scanning {name} ..."):
+                with st.spinner(f"Scanning {name} ...\u200b{'(Gemini)' if st.session_state.gemini_key else '(RF model)'}"):
                     res, df, info = pipeline.scan_to_rows(f.getvalue(), int(lecture), in_class, batch, layout=layout,
-                                                          review_below=review_below)
+                                                          review_below=review_below,
+                                                          gemini_api_key=st.session_state.gemini_key or None)
                 if df is None:
                     failed.append((name, " ".join(res.warnings) or "Couldn't find the attendance table in this photo."))
                     continue
@@ -436,6 +454,10 @@ elif st.session_state.stage == "review":
     if ok_pages == len(pages):
         st.success("Students identified from the **printed roll numbers** on " +
                    (f"all {len(pages)} pages." if multi else "the sheet."))
+    # Show which classifier was used
+    classifiers = list({p["info"].get("classifier", "random_forest") for p in pages})
+    if any("gemini" in c for c in classifiers):
+        st.success("🤖 **Gemini Vision** classified the attendance cells — expect higher accuracy.")
     if meta["batch"]:                                     # the sheet should belong to the batch that was selected
         blab = roster.set_index("label")["batch"]
         got = [blab.get(x) for x in full["student"].dropna()]

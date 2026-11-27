@@ -5,3 +5,4 @@ pandas
 pillow
 scikit-learn
 openpyxl
+google-genai
