@@ -40,6 +40,9 @@ class ScanResult:
     name_right: int = 0              # x where the printed Roll/Name columns end
     vt: tuple = (0.0, 0.0)           # column lean model: a column line at x leans dx/dy = vt[0] + vt[1]*x
     all_columns: dict = field(default_factory=dict)  # col_idx (1-based) -> list of CellResult
+    column_headers: dict = field(default_factory=dict) # col_idx -> crop of header above this column
+    column_dates: dict = field(default_factory=dict)   # col_idx -> detected date string
+    active_columns: list = field(default_factory=list) # active col indices
 
 
 # ----------------------------------------------------------------------------- loading
@@ -800,11 +803,22 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
     cols_to_scan = list(range(1, n_expts + 1)) if expt_no is None else [expt_no]
 
     all_columns_res = {}
+    header_crops = {}
     for c_idx in cols_to_scan:
         if layout == "theory":
             x0, x1 = xs[c_idx - 1], xs[c_idx]
         else:
             x0, x1 = xs[2 * (c_idx - 1)], xs[2 * (c_idx - 1) + 1]
+
+        # Extract header crop above row 0 (where date is written)
+        first_top = bands[0][0]
+        y_top_first = int(_line_y(first_top, (x0 + x1) / 2))
+        hx0 = max(0, int(at(x0, y_top_first)))
+        hx1 = min(Wt, int(at(x1, y_top_first)))
+        if y_top_first > 10 and hx1 > hx0:
+            header_crops[c_idx] = table[0:y_top_first, hx0:hx1]
+        else:
+            header_crops[c_idx] = None
 
         col_cells, feats, crops = [], [], []
         for i, (top, bot) in enumerate(bands):
@@ -854,7 +868,8 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2, cv2.LINE_AA)
 
     return ScanResult(table, len(bands), n_expts, selected_cells, warnings, dbg,
-                      name_right=int(xs[0]), vt=vt, all_columns=all_columns_res)
+                      name_right=int(xs[0]), vt=vt, all_columns=all_columns_res,
+                      column_headers=header_crops)
 
 
 # ----------------------------------------------------------------------------- built-in roll-number reader

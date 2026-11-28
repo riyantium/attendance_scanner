@@ -148,22 +148,32 @@ def row_strip(res, cell):
     return cv2.cvtColor(np.hstack([left, gap, sig]), cv2.COLOR_BGR2RGB)
 
 
-def build_dashboard(res, df, roster, offset=0, page=1, date=None):
-    """One row per student on one sheet page. Index = offset + row number, so pages never collide."""
+def build_dashboard(res, df, roster, offset=0, page=1, date=None, col_dates=None):
+    """One row per student cell on one sheet page. Index is unique cell identifier (page_col_row)."""
     t = res.rectified
     lab = roster.set_index("key")["label"]
     rows, idx = [], []
-    date_str = date.strftime("%d/%m/%Y") if date else "—"
+    col_dates = col_dates or getattr(res, "column_dates", {})
+    default_d = date.strftime("%d/%m/%Y") if date else "—"
+
     for _, r in df.iterrows():
-        cell = next(c for c in res.cells if c.row == r.i)
+        c_num = int(r.col) if hasattr(r, "col") and pd.notna(r.col) else 1
+        col_cells = res.all_columns.get(c_num, res.cells)
+        cell = next((c for c in col_cells if c.row == r.i), None)
+        if cell is None:
+            continue
         x0, ya, x1, yb = cell.box
         lx0, lya, lx1, lyb = cell.left_box or (0, ya, res.name_right, yb)
         flagged = bool(r.reason)
-        col_val = int(r.col) if hasattr(r, "col") and pd.notna(r.col) else 1
+        date_str = col_dates.get(c_num) or getattr(r, "date", None) or default_d
+        cell_id = f"p{page}_c{c_num}_r{int(r.i)}"
+
         rows.append({
+            "cell_id": cell_id,
             "page": page,
+            "col_idx": c_num,
+            "col": str(date_str) if date_str else f"Col {c_num}",
             "sr": int(r.i) + 1,
-            "col": date_str,
             "sheet": img_uri(crop_rgb(t, lx0, lya, lx1, lyb)),
             "student": lab.get(r.key) if r.key else None,
             "cell": img_uri(crop_rgb(t, x0, ya, x1, yb)),
@@ -174,33 +184,48 @@ def build_dashboard(res, df, roster, offset=0, page=1, date=None):
             "auto": r.auto,
             "status": r.final,
         })
-        idx.append(offset + int(r.i))
+        idx.append(cell_id)
+
     return pd.DataFrame(rows, index=idx)
 
 
-def build_output(full, meta, roster, extras, scan_pages=None) -> pd.DataFrame:
+def build_output(full, meta, roster, extras, scan_pages=None, col_dates=None) -> pd.DataFrame:
     by_label = roster.set_index("label")
+    col_dates = col_dates or {}
     rows = []
 
-    # If all_columns exists in scan_pages, build a multi-column output
+    # If all_columns exists in scan_pages, build multi-column output for active columns only
     if scan_pages and any(p["res"].all_columns for p in scan_pages):
-        for p in scan_pages:
+        for p_idx, p in enumerate(scan_pages, 1):
             res = p["res"]
             offset = p["offset"]
-            for col_idx, cells in res.all_columns.items():
+            active_cols = getattr(res, "active_columns", sorted(list(res.all_columns.keys())))
+            for col_idx in active_cols:
+                cells = res.all_columns.get(col_idx, [])
+                date_for_col = col_dates.get(col_idx) or getattr(res, "column_dates", {}).get(col_idx) or str(meta["date"])
                 for c in cells:
-                    gi = offset + c.row
-                    if gi in full.index:
-                        student_label = full.loc[gi, "student"]
-                        if pd.notna(student_label) and student_label in by_label.index:
-                            s = by_label.loc[student_label]
-                            # If primary column, take user-reviewed status; else auto status
-                            st_val = full.loc[gi, "status"] if (str(meta.get("lecture", "")).startswith("All") or col_idx == meta.get("lecture")) else ("Present" if c.status == "P" else "Absent")
-                            rows.append(dict(
-                                date=str(meta["date"]), session=meta["session"], course=meta["course"],
-                                class_name=meta["class_name"], batch=meta["batch"] or "", lecture=f"Col {col_idx}",
-                                roll_no=s.roll_no, name=s["name"], status="P" if st_val == "Present" else "A"
-                            ))
+                    cell_id = f"p{p_idx}_c{col_idx}_r{c.row}"
+                    if cell_id in full.index:
+                        st_val = full.loc[cell_id, "status"]
+                        student_label = full.loc[cell_id, "student"]
+                    else:
+                        st_val = "Present" if c.status == "P" else "Absent"
+                        matches = full[full["sr"] == (c.row + 1)]
+                        student_label = matches["student"].iloc[0] if len(matches) else None
+
+                    if pd.notna(student_label) and student_label in by_label.index:
+                        s = by_label.loc[student_label]
+                        rows.append(dict(
+                            date=str(date_for_col),
+                            session=meta["session"],
+                            course=meta["course"],
+                            class_name=meta["class_name"],
+                            batch=meta["batch"] or "",
+                            lecture=f"Col {col_idx}",
+                            roll_no=s.roll_no,
+                            name=s["name"],
+                            status="P" if st_val == "Present" else "A"
+                        ))
     else:
         for _, r in full.iterrows():
             if pd.notna(r["student"]) and r["student"] in by_label.index:
@@ -221,24 +246,31 @@ def build_output(full, meta, roster, extras, scan_pages=None) -> pd.DataFrame:
 
 
 def build_register(out: pd.DataFrame, all_sessions: list | None = None) -> pd.DataFrame:
-    """Convert long-format attendance rows into a traditional wide register.
-
-    Columns: Roll No | Name | <Date Session Lec> … | Total P | Total A | Attendance %
-    all_sessions: list of dicts with keys date/session/lecture/course (for multi-session registers).
-    If None, builds from whatever is in `out`.
-    """
+    """Convert long-format attendance rows into a traditional wide register with real dates as columns."""
     students = out[["roll_no", "name"]].drop_duplicates().sort_values("roll_no").reset_index(drop=True)
 
-    # Build a column label per session column in `out`
     def col_label(row):
-        d = pd.to_datetime(str(row["date"])).strftime("%d/%m")
+        raw_d = str(row["date"]).strip()
+        try:
+            d = pd.to_datetime(raw_d, format="mixed").strftime("%d/%m")
+        except Exception:
+            try:
+                d = pd.to_datetime(raw_d, dayfirst=True).strftime("%d/%m")
+            except Exception:
+                d = raw_d if raw_d and raw_d != "None" else ""
         sess = "L" if row["session"] == "Lecture" else "P"
-        return f"{d} {sess}{row['lecture']}"
+        lec = row.get("lecture", "")
+        return f"{d} {sess}" if d else f"{sess}{lec}"
 
     out = out.copy()
     out["_col"] = out.apply(col_label, axis=1)
     pivot = out.pivot_table(index="roll_no", columns="_col", values="status", aggfunc="first")
-    pivot = pivot.reindex(sorted(pivot.columns), axis=1)   # sort columns chronologically
+    # Preserve order of appearance in out
+    col_order = []
+    for c in out["_col"]:
+        if c not in col_order:
+            col_order.append(c)
+    pivot = pivot.reindex(col_order, axis=1)
 
     reg = students.merge(pivot.reset_index(), on="roll_no", how="left")
     att_cols = [c for c in reg.columns if c not in ("roll_no", "name")]
@@ -357,15 +389,15 @@ if not default_key:
     default_key = os.environ.get("GEMINI_API_KEY", "")
 
 for k, v in {"stage": "setup", "scan": None, "full": None, "meta": None, "extras": {}, "ver": 0,
-             "dash_key": None, "dash_base": None, "info": None, "gemini_key": default_key}.items():
+             "dash_key": None, "dash_base": None, "info": None, "gemini_key": default_key, "col_dates": {}}.items():
     st.session_state.setdefault(k, v)
 
 
 def reset():
-    for k in [k for k in st.session_state if k.startswith(("dash_", "ex_"))]:
+    for k in [k for k in st.session_state if k.startswith(("dash_", "ex_", "d_in_"))]:
         del st.session_state[k]
     st.session_state.update(stage="setup", scan=None, full=None, meta=None, extras={}, ver=0,
-                            dash_key=None, dash_base=None, info=None)
+                            dash_key=None, dash_base=None, info=None, col_dates={})
 
 
 roster = load_roster()
@@ -451,13 +483,17 @@ if st.session_state.stage == "setup":
                 if df is None:
                     failed.append((name, " ".join(res.warnings) or "Couldn't find the attendance table in this photo."))
                     continue
-                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1, date=date))
+                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1, date=date, col_dates=getattr(res, "column_dates", {})))
                 pages.append(dict(res=res, info=info, name=name, offset=offset, n=len(df)))
                 offset += len(df)
             if not frames:
                 for name, msg in failed:
                     st.error(f"**{name}**: {msg}")
             else:
+                all_col_dates = {}
+                for p in pages:
+                    all_col_dates.update(getattr(p["res"], "column_dates", {}))
+                st.session_state.col_dates = all_col_dates
                 st.session_state.scan = dict(pages=pages, failed=failed)
                 st.session_state.full = pd.concat(frames)
                 st.session_state.meta = dict(session=session, course=course, class_name=class_name,
@@ -527,12 +563,42 @@ elif st.session_state.stage == "review":
                 st.warning(f"You selected **batch {meta['batch']}**, but the roll numbers printed on the sheet belong to "
                            f"**batch {top}**. The students below follow the sheet. Start over if you picked the wrong batch.")
 
+    # ---- Session Dates (Editable bar)
+    all_active_cols = sorted(list({c for p in pages for c in getattr(p["res"], "active_columns", [])}))
+    if not all_active_cols:
+        all_active_cols = [1]
+
+    if "col_dates" not in st.session_state or not st.session_state.col_dates:
+        detected_d = {}
+        for p in pages:
+            detected_d.update(getattr(p["res"], "column_dates", {}))
+        if 1 not in detected_d or not detected_d[1]:
+            detected_d[1] = meta["date"].strftime("%d/%m/%Y")
+        st.session_state.col_dates = detected_d
+
+    with st.container(border=True):
+        st.markdown("📅 **Session Dates** (detected from sheet headers — edit any date if needed):")
+        n_dcols = max(1, min(len(all_active_cols), 6))
+        d_cols = st.columns(n_dcols)
+        date_changed = False
+        for i, c_num in enumerate(all_active_cols):
+            cur_val = st.session_state.col_dates.get(c_num) or ""
+            target_col = d_cols[i % n_dcols]
+            new_val = target_col.text_input(f"Col {c_num} Date", value=cur_val, key=f"d_in_{c_num}")
+            if new_val != cur_val:
+                st.session_state.col_dates[c_num] = new_val
+                date_changed = True
+                full.loc[full["col_idx"] == c_num, "col"] = new_val
+        if date_changed:
+            st.session_state.full = full
+            st.rerun()
+
     # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
     summary = st.container()
 
     # ---- toolbar
     t1, t2, t3 = st.columns([2.8, 1.3, 1.3])
-    view = t1.radio("Show", ["All students", "Needs checking", "Absent", "Present"], horizontal=True,
+    view = t1.radio("Show", ["Needs checking", "All students", "Absent", "Present"], horizontal=True,
                     label_visibility="collapsed")
     if t2.button("✓ Mark flagged reviewed"):
         full.loc[full["flagged"], "reviewed"] = True
@@ -554,13 +620,13 @@ elif st.session_state.stage == "review":
         st.session_state.dash_key = dkey
         st.session_state.dash_base = full[sel].copy()
     base = st.session_state.dash_base
-    cols = (["page"] if multi else []) + (["col"] if is_all_cols else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
+    cols = (["page"] if multi else []) + ["col", "sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
     edited = editor(
         base[cols], dkey, hide_index=True, num_rows="fixed", column_order=cols,
         disabled=[c for c in ["page", "col", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
         column_config={
             "page": st.column_config.NumberColumn("Page", width="small"),
-            "col": st.column_config.TextColumn("Date", width="small"),
+            "col": st.column_config.TextColumn("Session Date", width="small"),
             "sr": st.column_config.NumberColumn("#", width="small"),
             "sheet": st.column_config.ImageColumn("Printed on sheet", width="large"),
             "student": st.column_config.SelectboxColumn("Student (change if wrong)", options=list(roster["label"]),
@@ -600,11 +666,11 @@ elif st.session_state.stage == "review":
         st.session_state.extras = {x: st.radio(x, ["Present", "Absent"], key=f"ex_{x}", horizontal=True) for x in extra}
 
     # ---- confirm
-    dupes = full[full["student"].notna() & full.duplicated("student", keep=False)]
+    dupes = full[full["student"].notna() & full.duplicated(subset=["page", "col_idx", "student"], keep=False)]
     unassigned = full["student"].isna()
     st.divider()
     if len(dupes):
-        st.error("The same student is on more than one row: " + ", ".join(sorted(set(dupes["student"]))) +
+        st.error("The same student is on more than one row on the same page/date: " + ", ".join(sorted(set(dupes["student"]))) +
                  ". Change the Student of one of them.")
     if unassigned.any():
         st.error(f"{int(unassigned.sum())} row(s) have no student chosen.")
@@ -616,7 +682,7 @@ elif st.session_state.stage == "review":
         st.session_state.stage = "done"
         st.rerun()
     if not blocked:
-        b2.download_button("⬇ Draft CSV", build_output(full, meta, roster, st.session_state.extras, pages)
+        b2.download_button("⬇ Draft CSV", build_output(full, meta, roster, st.session_state.extras, pages, st.session_state.get("col_dates"))
                            .to_csv(index=False).encode(), file_name=csv_name(meta, "_DRAFT"), mime="text/csv")
     if b3.button("↩ Start over"):
         reset()
@@ -626,7 +692,7 @@ elif st.session_state.stage == "review":
 else:
     full, meta, pages = st.session_state.full, st.session_state.meta, st.session_state.scan["pages"]
     changed = full[full["status"] != full["auto"]]
-    out = build_output(full, meta, roster, st.session_state.extras, pages)
+    out = build_output(full, meta, roster, st.session_state.extras, pages, st.session_state.get("col_dates"))
     n_p, n_a = int((out.status == "P").sum()), int((out.status == "A").sum())
     st.success(f"Attendance confirmed: {n_p} present, {n_a} absent. You corrected {len(changed)} row(s) the scanner got wrong.")
 

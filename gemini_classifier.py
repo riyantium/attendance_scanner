@@ -153,9 +153,11 @@ def classify_cells_gemini(crops: list, api_key: str,
     return all_results
 
 
-def _make_grid_image(crops_grid: dict) -> tuple[bytes, int, int]:
+def _make_grid_image(crops_grid: dict, header_crops: dict | None = None) -> tuple[bytes, int, int]:
     """Stitch a 2D matrix of cell crops (rows x cols) into a single labeled grid image.
+    If header_crops is provided, places the column header crop (with handwritten date) above each column.
     crops_grid: dict mapping col_idx (1-based) -> list of crops (one per row)
+    header_crops: dict mapping col_idx -> crop of column header area
     Returns: (png_bytes, n_rows, n_cols)
     """
     col_keys = sorted(crops_grid.keys())
@@ -166,7 +168,10 @@ def _make_grid_image(crops_grid: dict) -> tuple[bytes, int, int]:
         return b"", 0, 0
 
     cell_w, cell_h = 75, 45
-    label_w, header_h = 32, 24
+    label_w = 32
+    has_headers = bool(header_crops)
+    header_crop_h = 70 if has_headers else 0
+    header_h = 24 + header_crop_h
 
     # Create canvas
     grid_w = label_w + n_cols * cell_w + (n_cols + 1) * 2
@@ -176,9 +181,21 @@ def _make_grid_image(crops_grid: dict) -> tuple[bytes, int, int]:
     # Draw Column Headers
     for c_i, c_num in enumerate(col_keys):
         x = label_w + c_i * (cell_w + 2) + 2
-        cv2.rectangle(canvas, (x, 0), (x + cell_w, header_h), (220, 220, 220), -1)
-        cv2.putText(canvas, f"C{c_num}", (x + cell_w // 4, header_h - 6),
+        # Header label C1, C2...
+        cv2.rectangle(canvas, (x, 0), (x + cell_w, 22), (220, 220, 220), -1)
+        cv2.putText(canvas, f"C{c_num}", (x + cell_w // 4, 16),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+        # Place header photo crop (where handwritten date is located)
+        if has_headers and c_num in header_crops:
+            hc = header_crops[c_num]
+            if hc is not None and hc.size > 0:
+                rgb_h = cv2.cvtColor(hc, cv2.COLOR_BGR2RGB) if hc.ndim == 3 else cv2.cvtColor(hc, cv2.COLOR_GRAY2RGB)
+                resized_h = cv2.resize(rgb_h, (cell_w, header_crop_h), interpolation=cv2.INTER_AREA)
+            else:
+                resized_h = np.full((header_crop_h, cell_w, 3), 245, dtype=np.uint8)
+            canvas[22:header_h, x:x + cell_w] = resized_h
+            cv2.rectangle(canvas, (x - 1, 21), (x + cell_w + 1, header_h + 1), (0, 0, 0), 1)
 
     # Place crops
     for r_i in range(n_rows):
@@ -208,33 +225,45 @@ def _make_grid_image(crops_grid: dict) -> tuple[bytes, int, int]:
 
 _GRID_PROMPT = """\
 You are an expert OCR system reviewing an attendance sheet grid from an Indian college.
-The image contains a matrix of attendance cells:
-- Rows are student rows labeled R1, R2, R3...
-- Columns are lecture/experiment sessions labeled C1, C2, C3...
+The image contains:
+1. Column Headers (at the top above each column labeled C1, C2...):
+   Above each column is a photo crop of the column header where the lecture/session date is written by hand.
+   - Read the handwritten date for each column if present (e.g. "23/07/2026", "23/07", "30/07", "01/10", etc.).
+   - If a column header is empty/blank or has no date, return null for that column's date.
 
-Classify EVERY single cell as one of:
-- "P"     -> Student signature, initial, checkmark, tick, or handwritten ink mark.
-- "AB"    -> Handwritten absence mark such as 'AB', 'A.B', 'Ab', 'A'.
-- "BLANK" -> Cell is empty or has only faint smudge / printed boundary line.
+2. Matrix of student attendance cells:
+   - Rows are student rows labeled R1, R2, R3...
+   - Columns are sessions labeled C1, C2, C3...
+   - Classify EVERY single cell as one of:
+     * "P"     -> Student signature, initial, checkmark, tick, or handwritten ink mark.
+     * "AB"    -> Handwritten absence mark such as 'AB', 'A.B', 'Ab', 'A'.
+     * "BLANK" -> Cell is empty or has only faint smudge / printed boundary line.
 
 Rules:
 1. Signatures usually take up significant space in the cell.
 2. AB marks are small, concise letter marks.
 3. If unsure between P and AB, output AB.
 
-Output MUST be a pure JSON 2D dictionary mapping "R<row>" to an object of column statuses:
+Output MUST be a pure JSON object in this exact format:
 {
-  "R1": {"C1": "P", "C2": "AB", ...},
-  "R2": {"C1": "P", "C2": "P", ...}
+  "dates": {
+    "C1": "23/07/2026",
+    "C2": "30/07/2026"
+  },
+  "grid": {
+    "R1": {"C1": "P", "C2": "AB"},
+    "R2": {"C1": "P", "C2": "P"}
+  }
 }
 Return ONLY valid JSON.
 """
 
 
-def classify_grid_gemini(crops_grid: dict, api_key: str, retry: int = 2) -> dict | None:
-    """Classify the entire table grid in a SINGLE Gemini 2.0 Flash API call.
+def classify_grid_gemini(crops_grid: dict, api_key: str, header_crops: dict | None = None, retry: int = 2) -> dict | None:
+    """Classify the entire table grid and read header dates in a SINGLE Gemini 2.0 Flash API call.
     crops_grid: {col_idx: [crop_row_0, crop_row_1, ...]}
-    Returns: {col_idx: [(status, conf), ...]} or None
+    header_crops: {col_idx: header_crop}
+    Returns: {"grid": {col_idx: [(status, conf), ...]}, "dates": {col_idx: "DD/MM/YYYY" or None}} or None
     """
     if not _SDK_OK or not api_key:
         return None
@@ -244,7 +273,7 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, retry: int = 2) -> dict
         return {}
 
     n_rows = len(crops_grid[col_keys[0]])
-    grid_bytes, rows_cnt, cols_cnt = _make_grid_image(crops_grid)
+    grid_bytes, rows_cnt, cols_cnt = _make_grid_image(crops_grid, header_crops)
     if not grid_bytes:
         return None
 
@@ -261,18 +290,31 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, retry: int = 2) -> dict
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0.0,
-                    max_output_tokens=3000,
+                    max_output_tokens=3500,
                 ),
             )
             raw = response.text or ""
             raw = re.sub(r"```(?:json)?", "", raw).strip()
             data = json.loads(raw)
 
+            # Support both {"dates": ..., "grid": ...} and older {"R1": ...}
+            dates_raw = data.get("dates", {}) if isinstance(data, dict) else {}
+            grid_data = data.get("grid", data) if isinstance(data, dict) else {}
+
+            # Dates by column
+            dates_by_col = {}
+            for c_num in col_keys:
+                d_val = dates_raw.get(f"C{c_num}") or dates_raw.get(str(c_num))
+                if d_val and isinstance(d_val, str) and d_val.lower() not in ("null", "none", "", "blank"):
+                    dates_by_col[c_num] = d_val.strip()
+                else:
+                    dates_by_col[c_num] = None
+
             # Reconstruct per-column lists
             result_by_col = {c: [] for c in col_keys}
             for r_i in range(1, n_rows + 1):
                 r_key = f"R{r_i}"
-                r_data = data.get(r_key, {})
+                r_data = grid_data.get(r_key, {}) if isinstance(grid_data, dict) else {}
                 for c_num in col_keys:
                     c_key = f"C{c_num}"
                     st_val = str(r_data.get(c_key, "BLANK")).upper().strip()
@@ -281,48 +323,13 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, retry: int = 2) -> dict
                     conf = 0.95 if st_val in ("P", "AB") else 0.85
                     result_by_col[c_num].append((st_val, conf))
 
-            return result_by_col
+            return {"grid": result_by_col, "dates": dates_by_col}
 
         except Exception as e:
             err = str(e).lower()
             if ("quota" in err or "rate" in err or "429" in err) and attempt < retry:
                 time.sleep(4 * (attempt + 1))
                 continue
-            return None
-
-    return None
-
-    """Single Gemini API call for one chunk of crops."""
-    strip_bytes = _make_strip(crops)
-    n = len(crops)
-
-    client = genai.Client(api_key=api_key)
-
-    prompt_with_count = _PROMPT + f"\n\nThere are exactly {n} cells numbered 1 to {n}."
-
-    for attempt in range(retry + 1):
-        try:
-            response = client.models.generate_content(
-                model=MODEL,
-                contents=[
-                    types.Part.from_bytes(data=strip_bytes, mime_type="image/png"),
-                    prompt_with_count,
-                ],
-                config=types.GenerateContentConfig(
-                    temperature=0.0,        # deterministic
-                    max_output_tokens=1024,
-                ),
-            )
-            text = response.text or ""
-            return _parse_response(text, n)
-
-        except Exception as e:
-            err = str(e).lower()
-            if "quota" in err or "rate" in err or "429" in err:
-                if attempt < retry:
-                    time.sleep(5 * (attempt + 1))
-                    continue
-            # Any other error: return None so caller falls back to RF
             return None
 
     return None

@@ -38,6 +38,7 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
         return res, None, info
 
     # ------------------------------------------------------------------ Gemini Vision (All columns or single)
+    header_crops = getattr(res, "column_headers", {})
     if _GEMINI_MODULE and gemini_classifier.is_available(gemini_api_key):
         t = res.rectified
         crops_grid = {}
@@ -50,8 +51,10 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
                 col_crops.append(crop if crop.size > 0 else None)
             crops_grid[c_idx] = col_crops
 
-        gemini_grid = gemini_classifier.classify_grid_gemini(crops_grid, gemini_api_key)
-        if gemini_grid:
+        gemini_res = gemini_classifier.classify_grid_gemini(crops_grid, gemini_api_key, header_crops=header_crops)
+        if gemini_res and isinstance(gemini_res, dict):
+            gemini_grid = gemini_res.get("grid", {})
+            res.column_dates = gemini_res.get("dates", {})
             info["classifier"] = "gemini (all columns)"
             for c_idx, results in gemini_grid.items():
                 if c_idx in res.all_columns:
@@ -63,6 +66,18 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
             res.cells = res.all_columns.get(pri_col, res.cells)
         else:
             info["classifier"] = "random_forest (gemini fallback)"
+
+    # Detect active columns (ignore completely blank future/unused columns)
+    active_cols = []
+    for c_idx, cell_list in res.all_columns.items():
+        has_date = bool(res.column_dates.get(c_idx))
+        has_marks = any(c.status in ("P", "AB") for c in cell_list)
+        if has_date or has_marks:
+            active_cols.append(c_idx)
+    # If no active detected, keep primary column
+    if not active_cols:
+        active_cols = [expt if expt is not None else 1]
+    res.active_columns = active_cols
 
 
     # ------------------------------------------------------------------ Roll-number matching
@@ -93,23 +108,29 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
 
     by_key = roster.set_index("key")
     rows = []
-    for c, printed, (key, verified) in zip(res.cells, readings, aligned):
-        stu = by_key.loc[key] if key else None
-        reasons = []
-        if info["mode"] == "ocr" and not verified:
-            reasons.append("name not confirmed from printed roll no")
-        if key is None:
-            reasons.append("no student for this row")
-        if c.status == "BLANK":
-            reasons.append("blank cell (counted absent)")
-        elif c.confidence < review_below:
-            reasons.append("low confidence")
-        rows.append(dict(i=c.row, key=key, col=pri_col_idx,
-                         roll=stu.roll_no if stu is not None else "",
-                         name=stu["name"] if stu is not None else "(choose student)",
-                         printed=(printed or "-").replace("_", "?"), verified=verified,
-                         auto="Present" if c.status == "P" else "Absent", kind=c.status,
-                         conf=round(c.confidence, 2), reason=", ".join(reasons)))
+    # If all-columns mode, generate rows across all active columns so human review covers all dates
+    cols_to_review = res.active_columns if expt is None else [pri_col_idx]
+
+    for c_idx in cols_to_review:
+        col_cells = res.all_columns.get(c_idx, res.cells)
+        col_date = res.column_dates.get(c_idx) if hasattr(res, "column_dates") else None
+        for c, printed, (key, verified) in zip(col_cells, readings, aligned):
+            stu = by_key.loc[key] if key else None
+            reasons = []
+            if info["mode"] == "ocr" and not verified:
+                reasons.append("name not confirmed from printed roll no")
+            if key is None:
+                reasons.append("no student for this row")
+            if c.confidence < review_below:
+                reasons.append("low confidence")
+            elif c.status == "BLANK" and len(cols_to_review) == 1:
+                reasons.append("blank cell (counted absent)")
+            rows.append(dict(i=c.row, key=key, col=c_idx, date=col_date,
+                             roll=stu.roll_no if stu is not None else "",
+                             name=stu["name"] if stu is not None else "(choose student)",
+                             printed=(printed or "-").replace("_", "?"), verified=verified,
+                             auto="Present" if c.status == "P" else "Absent", kind=c.status,
+                             conf=round(c.confidence, 2), reason=", ".join(reasons)))
     df = pd.DataFrame(rows)
     df["final"] = df["auto"]
     return res, df, info
