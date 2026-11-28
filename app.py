@@ -563,7 +563,7 @@ elif st.session_state.stage == "review":
                 st.warning(f"You selected **batch {meta['batch']}**, but the roll numbers printed on the sheet belong to "
                            f"**batch {top}**. The students below follow the sheet. Start over if you picked the wrong batch.")
 
-    # ---- Session Dates (Editable bar)
+    # ---- Session Dates & Column Tabs
     all_active_cols = sorted(list({c for p in pages for c in getattr(p["res"], "active_columns", [])}))
     if not all_active_cols:
         all_active_cols = [1]
@@ -576,57 +576,79 @@ elif st.session_state.stage == "review":
             detected_d[1] = meta["date"].strftime("%d/%m/%Y")
         st.session_state.col_dates = detected_d
 
+    # Choose which column / lecture date to review (one column at a time)
+    if "selected_col" not in st.session_state or st.session_state.selected_col not in all_active_cols:
+        st.session_state.selected_col = all_active_cols[0]
+
     with st.container(border=True):
-        st.markdown("📅 **Session Dates** (detected from sheet headers — edit any date if needed):")
-        n_dcols = max(1, min(len(all_active_cols), 6))
-        d_cols = st.columns(n_dcols)
-        date_changed = False
-        for i, c_num in enumerate(all_active_cols):
-            cur_val = st.session_state.col_dates.get(c_num) or ""
-            target_col = d_cols[i % n_dcols]
-            new_val = target_col.text_input(f"Col {c_num} Date", value=cur_val, key=f"d_in_{c_num}")
-            if new_val != cur_val:
-                st.session_state.col_dates[c_num] = new_val
-                date_changed = True
-                full.loc[full["col_idx"] == c_num, "col"] = new_val
-        if date_changed:
+        c_tabs, c_edit = st.columns([3.5, 1.5])
+        col_labels = {c: f"📅 {st.session_state.col_dates.get(c, f'Col {c}')} (Col {c})" for c in all_active_cols}
+        selected_col = c_tabs.radio("Lecture / Session Date to Review",
+                                    all_active_cols,
+                                    index=all_active_cols.index(st.session_state.selected_col),
+                                    format_func=lambda c: col_labels[c],
+                                    horizontal=True)
+        st.session_state.selected_col = selected_col
+
+        # Allow editing the date for this selected column
+        cur_d_val = st.session_state.col_dates.get(selected_col, "")
+        new_d_val = c_edit.text_input(f"Edit Date for Col {selected_col}", value=cur_d_val, key=f"d_edit_{selected_col}")
+        if new_d_val != cur_d_val:
+            st.session_state.col_dates[selected_col] = new_d_val
+            full.loc[full["col_idx"] == selected_col, "col"] = new_d_val
             st.session_state.full = full
             st.rerun()
+
+    # ---- Quick Absentee Glance for this selected date
+    col_full = full[full["col_idx"] == selected_col]
+    absent_names = col_full[col_full["status"] == "Absent"]["student"].dropna().tolist()
+    sel_date_str = st.session_state.col_dates.get(selected_col, f"Col {selected_col}")
+    if absent_names:
+        short_names = [s.split("·")[-1].strip() if "·" in s else s for s in absent_names]
+        st.info(f"📋 **Marked Absent on {sel_date_str} ({len(absent_names)} student{'s' if len(absent_names)>1 else ''}):** " +
+                ", ".join(f"**{name}**" for name in short_names) +
+                " — *If any of these actually signed, flip their status to Present below.*")
+    else:
+        st.success(f"✅ All students are marked **Present** on {sel_date_str}.")
 
     # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
     summary = st.container()
 
-    # ---- toolbar
+    # ---- toolbar (filtered to selected_col)
     t1, t2, t3 = st.columns([2.8, 1.3, 1.3])
     view = t1.radio("Show", ["Needs checking", "All students", "Absent", "Present"], horizontal=True,
                     label_visibility="collapsed")
     if t2.button("✓ Mark flagged reviewed"):
-        full.loc[full["flagged"], "reviewed"] = True
+        full.loc[(full["col_idx"] == selected_col) & full["flagged"], "reviewed"] = True
         st.session_state.ver += 1
         st.rerun()
     if t3.button("↺ Undo my edits"):
-        full["status"] = full["auto"]
-        full["reviewed"] = ~full["flagged"]
+        full.loc[full["col_idx"] == selected_col, "status"] = full.loc[full["col_idx"] == selected_col, "auto"]
+        full.loc[full["col_idx"] == selected_col, "reviewed"] = ~full.loc[full["col_idx"] == selected_col, "flagged"]
         st.session_state.ver += 1
         st.rerun()
 
-    # ---- dashboard (the editor is fed a *fixed* base per view so edits are never lost between reruns)
-    dkey = f"dash_{st.session_state.ver}_{view}"
+    # ---- dashboard for selected column
+    dkey = f"dash_{st.session_state.ver}_c{selected_col}_{view}"
+    col_mask = (full["col_idx"] == selected_col)
     if st.session_state.dash_key != dkey:
-        sel = {"All students": np.ones(len(full), bool),
-               "Needs checking": full["flagged"].values,
-               "Absent": (full["status"] == "Absent").values,
-               "Present": (full["status"] == "Present").values}[view]
+        sel = {
+            "All students": col_mask.values,
+            "Needs checking": (col_mask & full["flagged"]).values,
+            "Absent": (col_mask & (full["status"] == "Absent")).values,
+            "Present": (col_mask & (full["status"] == "Present")).values
+        }[view]
         st.session_state.dash_key = dkey
         st.session_state.dash_base = full[sel].copy()
+
     base = st.session_state.dash_base
-    cols = (["page"] if multi else []) + ["col", "sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
+    # Notice: 'col' (Session Date) removed from table columns since date is selected at the top!
+    cols = (["page"] if multi else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
     edited = editor(
         base[cols], dkey, hide_index=True, num_rows="fixed", column_order=cols,
-        disabled=[c for c in ["page", "col", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
+        disabled=[c for c in ["page", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
         column_config={
             "page": st.column_config.NumberColumn("Page", width="small"),
-            "col": st.column_config.TextColumn("Session Date", width="small"),
             "sr": st.column_config.NumberColumn("#", width="small"),
             "sheet": st.column_config.ImageColumn("Printed on sheet", width="large"),
             "student": st.column_config.SelectboxColumn("Student (change if wrong)", options=list(roster["label"]),
@@ -642,17 +664,18 @@ elif st.session_state.stage == "review":
         full.loc[edited.index, c] = edited[c].values
     st.session_state.full = full
     n_pend = int((full["flagged"] & ~full["reviewed"]).sum())
+    n_pend_col = int((col_full["flagged"] & ~col_full["reviewed"]).sum())
     with summary:
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Students", len(full))
-        m2.metric("Present", int((full["status"] == "Present").sum()))
-        m3.metric("Absent", int((full["status"] == "Absent").sum()))
-        m4.metric("Still to check", n_pend)
-        if n_pend:
-            st.warning(f"{n_pend} row(s) were doubtful (see the **Check** column). Look at the *Marked cell*, correct "
+        m1.metric(f"Students ({sel_date_str})", len(col_full))
+        m2.metric("Present", int((col_full["status"] == "Present").sum()))
+        m3.metric("Absent", int((col_full["status"] == "Absent").sum()))
+        m4.metric("Pending (This / All)", f"{n_pend_col} / {n_pend}")
+        if n_pend_col:
+            st.warning(f"{n_pend_col} row(s) doubtful for **{sel_date_str}**. Look at the *Marked cell*, correct "
                        "**Status** if needed, and tick **Reviewed**.")
         else:
-            st.success("Nothing left to check - you can confirm.")
+            st.success(f"Nothing left to check for **{sel_date_str}**.")
     st.caption("Click a **Status** cell to switch Present / Absent. Click a column header to sort. "
                "Doubtful rows are listed in **Needs checking**.")
 
@@ -702,26 +725,25 @@ else:
 
     st.subheader("📋 Attendance Register")
     st.caption("Traditional register view — green = Present, red = Absent. "
-               "Each scan adds one column; cumulative totals and % update automatically.")
+               "You can double-click any cell below to change P/A if needed before downloading.")
 
-    def _style_register(df):
-        styles = pd.DataFrame("", index=df.index, columns=df.columns)
-        for col in att_cols:
-            if col in df.columns:
-                styles[col] = df[col].map(
-                    lambda v: "background-color:#C6EFCE;color:#276221" if v == "P"
-                              else ("background-color:#FFC7CE;color:#9C0006" if v == "A" else ""))
-        if "Attendance %" in df.columns:
-            styles["Attendance %"] = df["Attendance %"].map(lambda v: (
-                "background-color:#C6EFCE;font-weight:bold" if str(v).replace("%","").replace(".","").isdigit() and float(str(v).replace("%","")) >= 75
-                else ("background-color:#FFEB9C;font-weight:bold" if str(v).replace("%","").replace(".","").isdigit() and float(str(v).replace("%","")) >= 60
-                      else "background-color:#FFC7CE;font-weight:bold")))
-        for col in ("Total Present", "Total Absent"):
-            if col in df.columns:
-                styles[col] = "font-weight:bold"
-        return styles
+    col_cfg = {
+        "Roll No": st.column_config.TextColumn("Roll No", disabled=True),
+        "Name": st.column_config.TextColumn("Name", disabled=True),
+        "Total Present": st.column_config.NumberColumn("Total Present", disabled=True),
+        "Total Absent": st.column_config.NumberColumn("Total Absent", disabled=True),
+        "Attendance %": st.column_config.TextColumn("Attendance %", disabled=True),
+    }
+    for c in att_cols:
+        col_cfg[c] = st.column_config.SelectboxColumn(c, options=["P", "A"], required=True)
 
-    st.dataframe(reg.style.apply(_style_register, axis=None), use_container_width=True, hide_index=True)
+    edited_reg = editor(reg, "reg_editor", column_config=col_cfg, hide_index=True)
+    if not edited_reg.equals(reg):
+        reg = edited_reg.copy()
+        reg["Total Present"] = (reg[att_cols] == "P").sum(axis=1)
+        reg["Total Absent"] = (reg[att_cols] == "A").sum(axis=1)
+        tot = reg["Total Present"] + reg["Total Absent"]
+        reg["Attendance %"] = (reg["Total Present"] / tot.replace(0, np.nan) * 100).round(1).astype(str) + "%"
 
     # ---- Download buttons -------------------------------------------------------
     st.subheader("⬇ Download")

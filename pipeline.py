@@ -123,8 +123,10 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
                 reasons.append("no student for this row")
             if c.confidence < review_below:
                 reasons.append("low confidence")
-            elif c.status == "BLANK" and len(cols_to_review) == 1:
-                reasons.append("blank cell (counted absent)")
+            elif c.status == "AB" and c.confidence < 0.96:
+                reasons.append("absence mark (AB)")
+            elif c.status == "BLANK" and c.confidence < 0.90:
+                reasons.append("faint / doubtful blank")
             rows.append(dict(i=c.row, key=key, col=c_idx, date=col_date,
                              roll=stu.roll_no if stu is not None else "",
                              name=stu["name"] if stu is not None else "(choose student)",
