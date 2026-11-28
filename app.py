@@ -158,9 +158,11 @@ def build_dashboard(res, df, roster, offset=0, page=1):
         x0, ya, x1, yb = cell.box
         lx0, lya, lx1, lyb = cell.left_box or (0, ya, res.name_right, yb)
         flagged = bool(r.reason)
+        col_val = int(r.col) if hasattr(r, "col") and pd.notna(r.col) else 1
         rows.append({
             "page": page,
             "sr": int(r.i) + 1,
+            "col": f"Col {col_val}",
             "sheet": img_uri(crop_rgb(t, lx0, lya, lx1, lyb)),
             "student": lab.get(r.key) if r.key else None,
             "cell": img_uri(crop_rgb(t, x0, ya, x1, yb)),
@@ -192,7 +194,7 @@ def build_output(full, meta, roster, extras, scan_pages=None) -> pd.DataFrame:
                         if pd.notna(student_label) and student_label in by_label.index:
                             s = by_label.loc[student_label]
                             # If primary column, take user-reviewed status; else auto status
-                            st_val = full.loc[gi, "status"] if (meta.get("lecture") == "All Columns" or col_idx == meta.get("lecture")) else ("Present" if c.status == "P" else "Absent")
+                            st_val = full.loc[gi, "status"] if (str(meta.get("lecture", "")).startswith("All") or col_idx == meta.get("lecture")) else ("Present" if c.status == "P" else "Absent")
                             rows.append(dict(
                                 date=str(meta["date"]), session=meta["session"], course=meta["course"],
                                 class_name=meta["class_name"], batch=meta["batch"] or "", lecture=f"Col {col_idx}",
@@ -464,8 +466,10 @@ elif st.session_state.stage == "review":
     pages, failed = st.session_state.scan["pages"], st.session_state.scan["failed"]
     full, meta = st.session_state.full, st.session_state.meta
     multi = len(pages) > 1
+    is_all_cols = str(meta.get("lecture", "")).startswith("All")
     b = f" · Batch {meta['batch']}" if meta["batch"] else ""
-    st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · Column {meta['lecture']} · {meta['date']:%d %b %Y}")
+    col_label = "All Columns" if is_all_cols else f"Column {meta['lecture']}"
+    st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · {col_label} · {meta['date']:%d %b %Y}")
     for name, msg in failed:
         st.error(f"**{name}** could not be read and is **not included** - {msg}")
     ok_pages = 0
@@ -529,12 +533,13 @@ elif st.session_state.stage == "review":
         st.session_state.dash_key = dkey
         st.session_state.dash_base = full[sel].copy()
     base = st.session_state.dash_base
-    cols = (["page"] if multi else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
+    cols = (["page"] if multi else []) + (["col"] if is_all_cols else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
     edited = editor(
         base[cols], dkey, hide_index=True, num_rows="fixed", column_order=cols,
-        disabled=["page", "sr", "sheet", "cell", "scanner", "check"],
+        disabled=[c for c in ["page", "col", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
         column_config={
             "page": st.column_config.NumberColumn("Page", width="small"),
+            "col": st.column_config.TextColumn("Date col", width="small"),
             "sr": st.column_config.NumberColumn("#", width="small"),
             "sheet": st.column_config.ImageColumn("Printed on sheet", width="large"),
             "student": st.column_config.SelectboxColumn("Student (change if wrong)", options=list(roster["label"]),

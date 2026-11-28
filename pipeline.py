@@ -24,13 +24,16 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
                  start_key: str | None = None, gemini_api_key: str | None = None):
     """-> (ScanResult, review dataframe | None, info dict).
     If expt is None, scans ALL columns at once.
-    info keys: mode ('ocr'|'order'|'manual'), engine, margin, skips, classifier.
+    info keys: mode ('ocr'|'order'|'manual'), engine, margin, skips, classifier, col_idx.
+    col_idx: the 1-based column index the review rows belong to (1 when all-columns mode).
     """
     img = scanner.load_image(img_bytes)
     res = scanner.scan_sheet(img, int(expt) if expt is not None else None,
                              28 if layout == "practical" else None, layout)
+    # col_idx = which column the review rows come from (primary column in all-columns mode = 1)
+    pri_col_idx = expt if expt is not None else 1
     info = dict(mode="order", ocr_share=0.0, engine=scanner.ocr_engine(),
-                margin=None, skips=0, classifier="random_forest")
+                margin=None, skips=0, classifier="random_forest", col_idx=pri_col_idx)
     if not res.n_rows_found:
         return res, None, info
 
@@ -101,7 +104,7 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
             reasons.append("blank cell (counted absent)")
         elif c.confidence < review_below:
             reasons.append("low confidence")
-        rows.append(dict(i=c.row, key=key,
+        rows.append(dict(i=c.row, key=key, col=pri_col_idx,
                          roll=stu.roll_no if stu is not None else "",
                          name=stu["name"] if stu is not None else "(choose student)",
                          printed=(printed or "-").replace("_", "?"), verified=verified,
