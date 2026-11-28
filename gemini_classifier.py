@@ -182,8 +182,8 @@ def _make_grid_image(crops_grid: dict, header_crops: dict | None = None) -> tupl
     for c_i, c_num in enumerate(col_keys):
         x = label_w + c_i * (cell_w + 2) + 2
         # Header label C1, C2...
-        cv2.rectangle(canvas, (x, 0), (x + cell_w, 22), (220, 220, 220), -1)
-        cv2.putText(canvas, f"C{c_num}", (x + cell_w // 4, 16),
+        cv2.rectangle(canvas, (x, 0), (x + cell_w, 24), (220, 220, 220), -1)
+        cv2.putText(canvas, f"C{c_num}", (x + cell_w // 4, 17),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
 
         # Place header photo crop (where handwritten date is located)
@@ -194,8 +194,8 @@ def _make_grid_image(crops_grid: dict, header_crops: dict | None = None) -> tupl
                 resized_h = cv2.resize(rgb_h, (cell_w, header_crop_h), interpolation=cv2.INTER_AREA)
             else:
                 resized_h = np.full((header_crop_h, cell_w, 3), 245, dtype=np.uint8)
-            canvas[22:header_h, x:x + cell_w] = resized_h
-            cv2.rectangle(canvas, (x - 1, 21), (x + cell_w + 1, header_h + 1), (0, 0, 0), 1)
+            canvas[24:24 + header_crop_h, x:x + cell_w] = resized_h
+            cv2.rectangle(canvas, (x - 1, 23), (x + cell_w + 1, header_h + 1), (0, 0, 0), 1)
 
     # Place crops
     for r_i in range(n_rows):
