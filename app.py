@@ -148,11 +148,12 @@ def row_strip(res, cell):
     return cv2.cvtColor(np.hstack([left, gap, sig]), cv2.COLOR_BGR2RGB)
 
 
-def build_dashboard(res, df, roster, offset=0, page=1):
+def build_dashboard(res, df, roster, offset=0, page=1, date=None):
     """One row per student on one sheet page. Index = offset + row number, so pages never collide."""
     t = res.rectified
     lab = roster.set_index("key")["label"]
     rows, idx = [], []
+    date_str = date.strftime("%d/%m/%Y") if date else "—"
     for _, r in df.iterrows():
         cell = next(c for c in res.cells if c.row == r.i)
         x0, ya, x1, yb = cell.box
@@ -162,7 +163,7 @@ def build_dashboard(res, df, roster, offset=0, page=1):
         rows.append({
             "page": page,
             "sr": int(r.i) + 1,
-            "col": f"Col {col_val}",
+            "col": date_str,
             "sheet": img_uri(crop_rgb(t, lx0, lya, lx1, lyb)),
             "student": lab.get(r.key) if r.key else None,
             "cell": img_uri(crop_rgb(t, x0, ya, x1, yb)),
@@ -428,6 +429,10 @@ if st.session_state.stage == "setup":
                              help="A class is usually too big for one sheet. Select all the pages together (or add "
                                   "them one by one). Use the phone camera (not a screenshot), whole table in frame.")
     if files:
+        st.info("📷 **Photo tips for best accuracy:** lay the sheet flat on a table, hold the phone directly above "
+                "it (no angle), ensure good lighting with no shadows, and keep the **entire table** in frame. "
+                "A tilted or blurry photo leads to wrong student matches and low-confidence readings.",
+                icon="💡")
         thumbs = st.columns(min(4, len(files)))
         for k, f in enumerate(files):
             thumbs[k % len(thumbs)].image(f, caption=f"Page {k + 1}: {getattr(f, 'name', '')}", width="stretch")
@@ -446,7 +451,7 @@ if st.session_state.stage == "setup":
                 if df is None:
                     failed.append((name, " ".join(res.warnings) or "Couldn't find the attendance table in this photo."))
                     continue
-                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1))
+                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1, date=date))
                 pages.append(dict(res=res, info=info, name=name, offset=offset, n=len(df)))
                 offset += len(df)
             if not frames:
@@ -497,6 +502,22 @@ elif st.session_state.stage == "review":
     classifiers = list({p["info"].get("classifier", "random_forest") for p in pages})
     if any("gemini" in c for c in classifiers):
         st.success("🤖 **Gemini Vision** classified the attendance cells — expect higher accuracy.")
+
+    # ---- Image quality warning: too many low-confidence / unmatched rows signals a bad photo
+    low_conf_rows = full["check"].str.contains("low confidence", na=False).sum()
+    low_conf_pct = low_conf_rows / max(1, len(full))
+    unmatched = full["student"].isna().sum()
+    if low_conf_pct >= 0.35 or unmatched >= 5:
+        st.warning(
+            f"⚠️ **Poor image quality detected** — {low_conf_rows} row(s) ({low_conf_pct:.0%}) have low confidence"
+            + (f" and {unmatched} student(s) could not be matched." if unmatched else ".") +
+            "\n\n**Please retake the photo:**\n"
+            "- Lay the sheet **flat** on a desk (no bends or curves)\n"
+            "- Hold the phone **directly overhead** — no tilt or angle\n"
+            "- Ensure the **entire table** is in frame\n"
+            "- Use **good lighting** — no shadows or glare\n\n"
+            "A clearer photo will greatly reduce errors and avoid duplicate-student conflicts."
+        )
     if meta["batch"]:                                     # the sheet should belong to the batch that was selected
         blab = roster.set_index("label")["batch"]
         got = [blab.get(x) for x in full["student"].dropna()]
@@ -539,7 +560,7 @@ elif st.session_state.stage == "review":
         disabled=[c for c in ["page", "col", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
         column_config={
             "page": st.column_config.NumberColumn("Page", width="small"),
-            "col": st.column_config.TextColumn("Date col", width="small"),
+            "col": st.column_config.TextColumn("Date", width="small"),
             "sr": st.column_config.NumberColumn("#", width="small"),
             "sheet": st.column_config.ImageColumn("Printed on sheet", width="large"),
             "student": st.column_config.SelectboxColumn("Student (change if wrong)", options=list(roster["label"]),
