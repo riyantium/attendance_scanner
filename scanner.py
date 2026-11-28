@@ -440,9 +440,11 @@ def detect_rows(table):
     return [(l[0], l[1]) for l in lines], P, flags
 
 
-def detect_columns(table, top, P):
-    """x positions of the 11 vertical lines that delimit the 5 x (Attd, Remark) column pairs,
-    found in the 'Attd (Sign)' header band just above the first student row (top = its y)."""
+def detect_columns(table, top, P, n_cols=10):
+    """x positions of the (n_cols+1) vertical lines that delimit n_cols attendance columns,
+    found in the 'Attd (Sign)' header band just above the first student row (top = its y).
+    Anchors to the rightmost *strong* vertical line in the header band instead of the
+    image edge, so slightly-cropped or angled photos still land on the correct columns."""
     H, W = table.shape[:2]
     y_a, y_b = max(0, int(top - 0.85 * P)), max(1, int(top - 0.12 * P))
     gray = cv2.cvtColor(table, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -452,7 +454,6 @@ def detect_columns(table, top, P):
     prof = dark[y_a:y_b].mean(0)
     prof = prof - cv2.blur(prof.reshape(1, -1), (25, 1)).ravel()
     prof = np.clip(prof, 0, None)
-    right = W - 1
 
     def peak(c, r=4):
         a_, b_ = max(0, int(c - r)), min(W, int(c + r + 1))
@@ -460,16 +461,37 @@ def detect_columns(table, top, P):
             return int(np.clip(c, 0, W - 1)), 0.0
         return a_ + int(np.argmax(prof[a_:b_])), float(prof[a_:b_].max())
 
-    edge = peak(right, 25)[0]
+    # Find the rightmost *strong* vertical line instead of hard-coding W-1.
+    # Look in the right 60% of the image for a clear peak; fall back to W-1.
+    search_start = int(0.40 * W)
+    right_prof = prof[search_start:].copy()
+    if right_prof.max() > 0:
+        # Find all peaks above 25% of max in the right region
+        threshold = 0.25 * right_prof.max()
+        candidate_xs = search_start + np.where(right_prof > threshold)[0]
+        if len(candidate_xs):
+            # Cluster nearby candidates and take rightmost cluster centre
+            edge_x = int(candidate_xs[-1])
+            # refine within ±20 px
+            edge, _ = peak(edge_x, 20)
+        else:
+            edge, _ = peak(W - 1, 25)
+    else:
+        edge, _ = peak(W - 1, 25)
+
+    # Column-width search: for 10 theory cols width is ~4–9% W; for 5 practical cols ~8–15% W
+    min_w = 0.03 * W * (10 / max(n_cols, 1))
+    max_w = 0.11 * W * (10 / max(n_cols, 1))
     best = (-1, None, 0)
-    for w in np.arange(0.05 * W, 0.10 * W, 0.5):
-        for cv_ in np.linspace(-0.05 * w, 0.05 * w, 11):
-            pos = [edge - i * w - cv_ * i * (10 - i) / 5.0 for i in range(11)]
+    for w in np.arange(min_w, max_w, 0.5):
+        for cv_ in np.linspace(-0.06 * w, 0.06 * w, 13):
+            pos = [edge - i * w - cv_ * i * (n_cols - i) / (n_cols / 2.0) for i in range(n_cols + 1)]
             sc = sum(peak(p, 3)[1] for p in pos)
             if sc > best[0]:
                 best = (sc, w, cv_)
     _, w, cv_ = best
-    return sorted(peak(edge - i * w - cv_ * i * (10 - i) / 5.0, max(3, int(0.08 * w)))[0] for i in range(11))
+    return sorted(peak(edge - i * w - cv_ * i * (n_cols - i) / (n_cols / 2.0),
+                       max(3, int(0.08 * w)))[0] for i in range(n_cols + 1))
 
 
 # ----------------------------------------------------------------------------- classify
@@ -760,8 +782,12 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
         bands = bands[:n_students]
 
     yh = _line_y(bands[0][0], 0.8 * Wt) - 0.5 * P             # height at which the column lines were measured
-    xs = detect_columns(table, yh + 0.5 * P, P)
     n_expts = LAYOUTS.get(layout, 5)
+    # detect_columns always locates 11 vertical lines (10 sub-columns):
+    # theory:    10 date cols   → xs[c-1] to xs[c]  for c_idx 1..10
+    # practical: 5 × (Attd+Rem) → xs[2*(c-1)] to xs[2*(c-1)+1] for c_idx 1..5
+    n_subcols = 10   # always 10 sub-columns (11 lines) on both sheet types
+    xs = detect_columns(table, yh + 0.5 * P, P, n_cols=n_subcols)
 
     def at(x, y):                                              # where a column line really is at height y
         return x + _lean(vt, x) * (y - yh)
