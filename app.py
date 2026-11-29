@@ -579,19 +579,48 @@ elif st.session_state.stage == "review":
     # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
     summary = st.container()
 
+    # ---- V2 visual correction panel: inspect the selected column and flip a row directly
+    with st.expander(f"🖼️ Scanned Sheet Image & Visual Corrections for {sel_date_str} (Click to view / correct)",
+                    expanded=True):
+        v_img_col, v_act_col = st.columns([2.0, 1.8])
+        with v_img_col:
+            for k, page in enumerate(pages, 1):
+                preview = _get_col_preview_image(page, selected_col, full)
+                if preview is not None:
+                    show_img(preview, caption=f"Page {k}: Column {selected_col} ({sel_date_str}) — Green=Present, Red=Absent")
+        with v_act_col:
+            st.markdown("##### ✏️ Correct Errors on Image")
+            st.caption("Spot a box that is green but should be red (Absent), or red but should be green "
+                       "(Present)? Pick the row number and flip it instantly.")
+            col_rows_data = full[full["col_idx"] == selected_col].sort_values(["page", "sr"])
+            row_options, row_map = [], {}
+            for cell_id, r in col_rows_data.iterrows():
+                page_prefix = f"Page {int(r['page'])} · " if multi else ""
+                student = r["student"].split("·")[-1].strip() if pd.notna(r["student"]) else "(unassigned)"
+                option = f"{page_prefix}Row #{int(r['sr'])}: {student} [{r['status']}]"
+                row_options.append(option)
+                row_map[option] = cell_id
+            if row_options:
+                chosen_opt = st.selectbox("Select Row from image:", row_options, key=f"sel_row_{selected_col}")
+                target_id = row_map[chosen_opt]
+                cur_st = full.at[target_id, "status"]
+                opp_st = "Absent" if cur_st == "Present" else "Present"
+                if st.button(f"⇄ FLIP ROW #{int(full.at[target_id, 'sr'])} TO {opp_st.upper()}", type="primary",
+                             key=f"btn_flip_{selected_col}_{target_id}"):
+                    full.at[target_id, "status"] = opp_st
+                    full.at[target_id, "reviewed"] = True
+                    st.session_state.full = full
+                    st.session_state.ver += 1
+                    st.rerun()
+
     # ---- toolbar (filtered to selected_col)
-    t1, t2, t3 = st.columns([2.8, 1.3, 1.3])
-    view = t1.radio("Show", ["Needs checking", "All students", "Absent", "Present"], horizontal=True,
+    t1, t2 = st.columns([2.8, 1.3])
+    view = t1.radio("Show", ["All students", "Absent", "Present"], horizontal=True,
                     label_visibility="collapsed")
     col_mask = full["col_idx"] == selected_col
-    pending = col_mask & full["flagged"] & ~full["reviewed"]
-    if t2.button("✓ Mark flagged reviewed", disabled=not pending.any()):
-        full.loc[(full["col_idx"] == selected_col) & full["flagged"], "reviewed"] = True
-        st.session_state.ver += 1
-        st.rerun()
-    if t3.button("↺ Undo my edits"):
+    # The old checklist workflow was intentionally removed; corrections happen in the image panel above.
+    if t2.button("↺ Undo my edits"):
         full.loc[full["col_idx"] == selected_col, "status"] = full.loc[full["col_idx"] == selected_col, "auto"]
-        full.loc[full["col_idx"] == selected_col, "reviewed"] = ~full.loc[full["col_idx"] == selected_col, "flagged"]
         st.session_state.ver += 1
         st.rerun()
 
@@ -601,7 +630,6 @@ elif st.session_state.stage == "review":
         st.session_state.pop(dkey, None)
         sel = {
             "All students": col_mask.values,
-            "Needs checking": (col_mask & full["flagged"]).values,
             "Absent": (col_mask & (full["status"] == "Absent")).values,
             "Present": (col_mask & (full["status"] == "Present")).values
         }[view]
@@ -610,7 +638,7 @@ elif st.session_state.stage == "review":
 
     base = st.session_state.dash_base
     # Notice: 'col' (Session Date) removed from table columns since date is selected at the top!
-    cols = (["page"] if multi else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "reviewed", "status"]
+    cols = (["page"] if multi else []) + ["sr", "sheet", "student", "cell", "scanner", "check", "status"]
     edited = editor(
         base[cols], dkey, hide_index=True, num_rows="fixed", column_order=cols,
         disabled=[c for c in ["page", "sr", "sheet", "cell", "scanner", "check"] if c in cols],
@@ -623,11 +651,10 @@ elif st.session_state.stage == "review":
             "cell": st.column_config.ImageColumn("Marked cell", width="medium"),
             "scanner": st.column_config.TextColumn("Scanner read", width="small"),
             "check": st.column_config.TextColumn("Check", width="medium"),
-            "reviewed": st.column_config.CheckboxColumn("Reviewed ✓", width="small"),
             "status": st.column_config.SelectboxColumn("Status  ◀ edit here", options=["Present", "Absent"],
                                                        required=True, width="small"),
         })
-    for c in ("student", "status", "reviewed"):                  # write the faculty's edits back to the full table
+    for c in ("student", "status"):                  # write the faculty's edits back to the full table
         full.loc[edited.index, c] = edited[c].values
     changed_students = edited[edited["student"].fillna("") != base["student"].fillna("")]
     for cell_id, row in changed_students.iterrows():
@@ -635,27 +662,13 @@ elif st.session_state.stage == "review":
         full.loc[physical_row, "student"] = row["student"]
     st.session_state.full = full
     col_full = full[col_mask]
-    n_pend = int((full["flagged"] & ~full["reviewed"]).sum())
-    n_pend_col = int((col_full["flagged"] & ~col_full["reviewed"]).sum())
     with summary:
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2, m3 = st.columns(3)
         m1.metric(f"Students ({sel_date_str})", len(col_full))
         m2.metric("Present", int((col_full["status"] == "Present").sum()))
         m3.metric("Absent", int((col_full["status"] == "Absent").sum()))
-        m4.metric("Pending (This / All)", f"{n_pend_col} / {n_pend}")
-        if n_pend_col:
-            st.warning(f"{n_pend_col} row(s) doubtful for **{sel_date_str}**. Look at the *Marked cell*, correct "
-                       "**Status** if needed, and tick **Reviewed**.")
-        else:
-            st.success(f"Nothing left to check for **{sel_date_str}**.")
     st.caption("Click a **Status** cell to switch Present / Absent. Click a column header to sort. "
-               "Doubtful rows are listed in **Needs checking**.")
-
-    with st.expander(f"Scanned sheet for {sel_date_str}"):
-        for k, page in enumerate(pages, 1):
-            preview = _get_col_preview_image(page, selected_col, full)
-            if preview is not None:
-                show_img(preview, caption=f"Page {k}: {page['name']}")
+               "Use the image panel above to flip any misclassified row instantly.")
 
     with st.expander("Students not on the printed list (e.g. written by hand)"):
         used = set(col_full["student"].dropna())
@@ -685,9 +698,7 @@ elif st.session_state.stage == "review":
     missing_dates = [f"Col {col}" for col in all_active_cols if not session_date(col_dates.get(col))]
     if missing_dates:
         st.warning("Enter a valid session date (DD/MM/YYYY) for " + ", ".join(missing_dates) + ".")
-    blocked = bool(len(dupes) or unassigned.any() or n_pend or missing_dates)
-    if n_pend:
-        st.caption(f"Tick **Reviewed** on the {n_pend} remaining doubtful row(s) to enable Confirm.")
+    blocked = bool(len(dupes) or unassigned.any() or missing_dates)
     b1, b2, b3, _ = st.columns([1.3, 1.3, 1.3, 2])
     if b1.button("✓ Confirm attendance", type="primary", disabled=blocked):
         st.session_state.stage = "done"
