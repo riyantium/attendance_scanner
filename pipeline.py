@@ -38,17 +38,18 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
         return res, None, info
 
     # ------------------------------------------------------------------ Gemini Vision (All columns or single)
+    uncertain_cells = {}
     header_crops = getattr(res, "column_headers", {})
     if _GEMINI_MODULE and gemini_classifier.is_available(gemini_api_key):
         t = res.rectified
         crops_grid = {}
         for c_idx, cell_list in res.all_columns.items():
-            col_crops = []
+            col_crops = [None] * res.n_rows_found
             for c in cell_list:
                 x0, ya, x1, yb = c.box
                 ix, iy = int(0.04 * (x1 - x0)), int(0.08 * (yb - ya))
                 crop = t[max(0, ya + iy): yb - iy, max(0, x0 + ix): x1 - ix]
-                col_crops.append(crop if crop.size > 0 else None)
+                col_crops[c.row] = crop if crop.size > 0 else None
             crops_grid[c_idx] = col_crops
 
         gemini_res = gemini_classifier.classify_grid_gemini(crops_grid, gemini_api_key, header_crops=header_crops)
@@ -58,12 +59,15 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
             info["classifier"] = "gemini (all columns)"
             for c_idx, results in gemini_grid.items():
                 if c_idx in res.all_columns:
-                    for cell, (gstatus, gconf) in zip(res.all_columns[c_idx], results):
+                    for cell in res.all_columns[c_idx]:
+                        gstatus, gconf = results[cell.row]
+                        if gstatus is None:
+                            uncertain_cells[c_idx, cell.row] = "Gemini could not read this cell"
+                            continue
+                        if (cell.status == "P") != (gstatus == "P") and cell.confidence >= 0.70:
+                            uncertain_cells[c_idx, cell.row] = "local and Gemini readings disagree"
                         cell.status = gstatus
                         cell.confidence = gconf
-            # Also patch res.cells
-            pri_col = expt if expt is not None else 1
-            res.cells = res.all_columns.get(pri_col, res.cells)
         else:
             info["classifier"] = "random_forest (gemini fallback)"
 
@@ -74,16 +78,15 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
         has_marks = any(c.status in ("P", "AB") for c in cell_list)
         if has_date or has_marks:
             active_cols.append(c_idx)
-    # If no active detected, keep primary column
-    if not active_cols:
-        active_cols = [expt if expt is not None else 1]
-    res.active_columns = active_cols
+    res.active_columns = [expt] if expt is not None else active_cols
 
     # Re-render debug image to reflect updated cell statuses
     res.debug = scanner.render_debug_image(res.rectified, res.all_columns, cols_to_scan=res.active_columns)
 
 
     # ------------------------------------------------------------------ Roll-number matching
+    # Match identity using the widest set of readable rows, then join by physical row.
+    res.cells = max(res.all_columns.values(), key=len)
     keys = list(roster["key"])
     built = scanner.match_rows_builtin(res, keys)       # 1) built-in digit reader
     if built is not None:
@@ -111,31 +114,35 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
 
     by_key = roster.set_index("key")
     rows = []
-    # If all-columns mode, generate rows across all active columns so human review covers all dates
-    cols_to_review = res.active_columns if expt is None else [pri_col_idx]
-
-    for c_idx in cols_to_review:
-        col_cells = res.all_columns.get(c_idx, res.cells)
-        col_date = res.column_dates.get(c_idx) if hasattr(res, "column_dates") else None
-        for c, printed, (key, verified) in zip(col_cells, readings, aligned):
+    identities = {c.row: (printed, key, verified)
+                  for c, printed, (key, verified) in zip(res.cells, readings, aligned)}
+    row_examples = {cell.row: cell for cells in res.all_columns.values() for cell in cells}
+    for c_idx, col_cells in res.all_columns.items():
+        col_date = res.column_dates.get(c_idx)
+        by_row = {cell.row: cell for cell in col_cells}
+        for row in sorted(row_examples):
+            c = by_row.get(row)
+            printed, key, verified = identities.get(row, (None, None, False))
             stu = by_key.loc[key] if key else None
             reasons = []
-            if info["mode"] == "ocr" and not verified:
+            if key is not None and not verified:
                 reasons.append("name not confirmed from printed roll no")
             if key is None:
                 reasons.append("no student for this row")
-            if c.confidence < review_below:
+            if (c_idx, row) in uncertain_cells:
+                reasons.append(uncertain_cells[c_idx, row])
+            if c is None:
+                reasons.append("attendance cell could not be cropped")
+            elif c.confidence < review_below:
                 reasons.append("low confidence")
-            elif c.status == "AB" and c.confidence < 0.96:
-                reasons.append("absence mark (AB)")
-            elif c.status == "BLANK" and c.confidence < 0.90:
-                reasons.append("faint / doubtful blank")
-            rows.append(dict(i=c.row, key=key, col=c_idx, date=col_date,
+            rows.append(dict(i=row, key=key, col=c_idx, date=col_date,
                              roll=stu.roll_no if stu is not None else "",
                              name=stu["name"] if stu is not None else "(choose student)",
                              printed=(printed or "-").replace("_", "?"), verified=verified,
-                             auto="Present" if c.status == "P" else "Absent", kind=c.status,
-                             conf=round(c.confidence, 2), reason=", ".join(reasons)))
+                             auto="Present" if c and c.status == "P" else "Absent", kind=c.status if c else None,
+                             conf=round(c.confidence, 2) if c else 0.0, reason=", ".join(reasons)))
+    if not rows:
+        return res, None, info
     df = pd.DataFrame(rows)
     df["final"] = df["auto"]
     return res, df, info

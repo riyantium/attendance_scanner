@@ -10,8 +10,8 @@ the course list follows the session type). Each class's students come
 from `roster.csv` (columns `class_name, batch, roll_no, name`); all current students are in AD-1 - add the AD-2 / AD-3
 students as new rows with their class_name.
 
-Flow: pick date / session (Lecture = theory sheet, Practical = practical sheet) / course / class (+ batch) / column ->
-upload **all pages** of the class's sheet (several photos at once) -> auto-marking -> one review dashboard -> confirm -> CSV.
+Flow: pick session (Lecture = theory sheet, Practical = practical sheet) / course / class (+ batch) / column ->
+upload **all pages** of the class's sheet (several photos at once) -> auto-marking -> one review dashboard -> confirm -> register and Excel/CSV downloads.
 Pages can be added in any order: each is matched to students by its printed roll numbers and the pages are merged.
 
 - **Absent = an AB mark in any ink, or a blank cell.** Everything else = Present. Signatures are never verified;
@@ -37,11 +37,15 @@ Pages can be added in any order: each is matched to students by its printed roll
 7. If no table is found the scanner **refuses with a message** instead of guessing.
 
 ## Review dashboard
-One row per student: *Printed on sheet* image | *Student* (dropdown - change if matched wrongly) | *Marked cell*
+Select a session column to see its flagged cells. Gemini reads handwritten dates from the column headers.
+Complete or correct any missing or conflicting dates before confirming.
+
+One row per student in the selected session: *Printed on sheet* image | *Student* (dropdown - change if matched wrongly) | *Marked cell*
 image | scanner reading + confidence | *Check* reason | *Reviewed* tick | **Status (last column, editable)**.
 Filters: All / Needs checking / Absent / Present. Every flagged row must be ticked "Reviewed" before **Confirm** is
-enabled; duplicate / unassigned students also block it. CSV columns: date, session, course, class_name, batch,
-lecture, roll_no, name, status (P/A).
+enabled. The confirmed register and Excel include all scanned students and used sessions, including confidently
+classified cells. The long CSV export includes date, session, course, class_name, batch, lecture, roll_no, name,
+and status (P/A).
 
 ## Accuracy (three labelled sheets: 2 practical + 1 theory, 20 columns, ~680 cells)
 - **Roll-number reader** (`python train_digits.py --cv`, each sheet held out in turn): right student on
