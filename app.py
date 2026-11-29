@@ -511,6 +511,45 @@ elif st.session_state.stage == "review":
     b = f" · Batch {meta['batch']}" if meta["batch"] else ""
     col_label = "All Columns" if is_all_cols else f"Column {meta['lecture']}"
     st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · {col_label} · {meta['date']:%d %b %Y}")
+
+    def show_img(img_bgr, caption=""):
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        try:
+            st.image(img_rgb, caption=caption, width="stretch")
+        except TypeError:
+            st.image(img_rgb, caption=caption, use_container_width=True)
+
+    def _get_page_debug_image(p, full_df, highlight_col=None):
+        res = p["res"]
+        page_rows = full_df[full_df["page"] == p.get("page_no", 1)] if "page" in full_df.columns else full_df
+        status_overrides = {}
+        for _, r in page_rows.iterrows():
+            try:
+                c_i = int(r["col_idx"])
+                r_i = int(r["sr"]) - 1
+                status_overrides[(c_i, r_i)] = r["status"]
+            except (ValueError, KeyError):
+                pass
+        return scanner.render_debug_image(res.rectified, res.all_columns,
+                                          cols_to_scan=getattr(res, "active_columns", None),
+                                          status_overrides=status_overrides,
+                                          highlight_col=highlight_col)
+
+    def _get_col_preview_image(p, col_idx, full_df):
+        res = p["res"]
+        page_rows = full_df[full_df["page"] == p.get("page_no", 1)] if "page" in full_df.columns else full_df
+        status_overrides = {}
+        for _, r in page_rows.iterrows():
+            try:
+                c_i = int(r["col_idx"])
+                r_i = int(r["sr"]) - 1
+                status_overrides[(c_i, r_i)] = r["status"]
+            except (ValueError, KeyError):
+                pass
+        return scanner.render_column_preview(res.rectified, res.all_columns, col_idx,
+                                             status_overrides=status_overrides,
+                                             name_right=getattr(res, "name_right", None))
+
     for name, msg in failed:
         st.error(f"**{name}** could not be read and is **not included** - {msg}")
     ok_pages = 0
@@ -611,6 +650,38 @@ elif st.session_state.stage == "review":
     else:
         st.success(f"✅ All students are marked **Present** on {sel_date_str}.")
 
+    # ---- Visual Sheet Verification & Error Correction on Image
+    with st.expander(f"🖼️ Scanned Sheet Image & Visual Corrections for {sel_date_str} (Click to view / correct)", expanded=True):
+        v_img_col, v_act_col = st.columns([2.0, 1.8])
+        with v_img_col:
+            preview_img = _get_col_preview_image(pages[0], selected_col, full)
+            if preview_img is not None:
+                show_img(preview_img, caption=f"Page 1: Column {selected_col} ({sel_date_str}) — Green=Present, Red=Absent")
+            else:
+                show_img(_get_page_debug_image(pages[0], full, selected_col), caption=f"Page 1 for {sel_date_str}")
+
+        with v_act_col:
+            st.markdown("##### ✏️ Correct Errors on Image")
+            st.caption("Spot a box that is green but should be red (Absent), or red but should be green (Present)? "
+                       "Pick the row number and flip it instantly.")
+            col_rows_data = full[full["col_idx"] == selected_col].sort_values("sr")
+            row_options = [
+                f"Row #{r['sr']}: {r['student'].split('·')[-1].strip() if pd.notna(r['student']) else '(unassigned)'}  [{r['status']}]"
+                for _, r in col_rows_data.iterrows()
+            ]
+            row_map = {opt: r["sr"] for opt, (_, r) in zip(row_options, col_rows_data.iterrows())}
+            if row_options:
+                chosen_opt = st.selectbox("Select Row from image:", row_options, key=f"sel_row_{selected_col}")
+                target_sr = row_map[chosen_opt]
+                cur_st = full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "status"].values[0]
+                opp_st = "Absent" if cur_st == "Present" else "Present"
+                if st.button(f"⇄ Flip Row #{target_sr} to {opp_st.upper()}", type="primary", key=f"btn_flip_{selected_col}_{target_sr}"):
+                    full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "status"] = opp_st
+                    full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "reviewed"] = True
+                    st.session_state.full = full
+                    st.session_state.ver += 1
+                    st.rerun()
+
     # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
     summary = st.container()
 
@@ -681,7 +752,7 @@ elif st.session_state.stage == "review":
 
     with st.expander("Full sheet(s) as scanned (green = present, red = absent, grey = blank)"):
         for k, p in enumerate(pages, 1):
-            st.image(cv2.cvtColor(p["res"].debug, cv2.COLOR_BGR2RGB), caption=f"Page {k}: {p['name']}", width="stretch")
+            show_img(_get_page_debug_image(p, full, highlight_col=selected_col), caption=f"Page {k}: {p['name']}")
 
     with st.expander("Students not on the printed list (e.g. written by hand)"):
         used = set(full["student"].dropna())

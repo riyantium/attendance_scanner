@@ -626,6 +626,14 @@ def refine_with_sheet_context(cells, features):
     features: list of (feature_vector, ink_ratio, span_x, red) per cell, same order as cells.
     Mutates cells in place (status / confidence)."""
     inked = [i for i, c in enumerate(cells) if c.status != BLANK]
+    for i in inked:
+        c = cells[i]
+        _, ink_ratio, span_x, red = features[i]
+        # Red ink mark is almost certainly an absence mark made by teacher/examiner
+        if red >= 0.12:
+            c.status = ABSENT
+            c.confidence = 0.95
+
     solid = [features[i][1] for i in inked if cells[i].status == PRESENT and cells[i].confidence >= 0.8]
     if len(solid) < 4:
         return
@@ -635,12 +643,11 @@ def refine_with_sheet_context(cells, features):
         c = cells[i]
         rel_ink = features[i][1] / max(ref_ink, 1e-6)
         rel_span = features[i][2] / max(ref_span, 1e-6)
-        # relative evidence for "signature": ~1 when as big as a typical signature on this sheet, ~0 when tiny
-        p_rel = float(np.clip(0.4 * min(rel_ink, 1.5) + 0.4 * min(rel_span, 1.5), 0, 1))
-        rel_status = PRESENT if p_rel >= 0.5 else ABSENT
-        # Never flip the model's verdict (unvalidated): only *lower confidence* when the cell looks unlike the
-        # rest of the sheet's signed cells, so a human is asked to look at it.
-        if rel_status != c.status:
+        # When ink is noticeably smaller/lighter than signatures on this sheet, it's an AB mark
+        if c.status == PRESENT and (rel_ink < 0.36 or (rel_ink < 0.42 and rel_span < 0.60)):
+            c.status = ABSENT
+            c.confidence = 0.70
+        elif rel_ink < 0.45:
             c.confidence = float(min(c.confidence, 0.70))
 
 
@@ -858,18 +865,74 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
     selected_cells = all_columns_res.get(primary_col, [])
 
     # Debug visualization for scanned columns
-    for c_idx in cols_to_scan:
-        for c in all_columns_res.get(c_idx, []):
-            x0_, ya_, x1_, yb_ = c.box
-            col = {PRESENT: (0, 170, 0), ABSENT: (0, 0, 220), BLANK: (150, 150, 150)}[c.status]
-            cv2.rectangle(dbg, (x0_, ya_), (x1_, yb_), col, 2)
-            if c_idx == 1:
-                cv2.putText(dbg, str(c.row + 1), (max(4, x0_ - 50), int((ya_ + yb_) / 2) + 6),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2, cv2.LINE_AA)
+    dbg = render_debug_image(table, all_columns_res, cols_to_scan=cols_to_scan)
 
     return ScanResult(table, len(bands), n_expts, selected_cells, warnings, dbg,
                       name_right=int(xs[0]), vt=vt, all_columns=all_columns_res,
                       column_headers=header_crops)
+
+
+def render_debug_image(table, all_columns, cols_to_scan=None, status_overrides=None, highlight_col=None):
+    """Render an annotated image of the attendance table with colored bounding boxes and row numbers.
+    - Green: Present
+    - Red: Absent
+    - Grey: Blank
+    - status_overrides: optional dict mapping (col_idx, row_idx) -> "Present" / "Absent" / "Blank" or P/AB/BLANK
+    - highlight_col: col_idx to highlight with thicker border
+    """
+    dbg = table.copy()
+    if cols_to_scan is None:
+        cols_to_scan = sorted(all_columns.keys())
+
+    first_col = cols_to_scan[0] if cols_to_scan else 1
+
+    for c_idx in cols_to_scan:
+        is_hl = (highlight_col is not None and c_idx == highlight_col)
+        thickness = 3 if is_hl else 2
+        for c in all_columns.get(c_idx, []):
+            x0_, ya_, x1_, yb_ = c.box
+            st = c.status
+            if status_overrides and (c_idx, c.row) in status_overrides:
+                override = status_overrides[(c_idx, c.row)]
+                if isinstance(override, str):
+                    st = {"Present": PRESENT, "Absent": ABSENT, "Blank": BLANK}.get(override, st)
+                else:
+                    st = override
+
+            col = {PRESENT: (0, 170, 0), ABSENT: (0, 0, 220), BLANK: (150, 150, 150)}.get(st, (150, 150, 150))
+            cv2.rectangle(dbg, (x0_, ya_), (x1_, yb_), col, thickness)
+            if c_idx == first_col:
+                cv2.putText(dbg, str(c.row + 1), (max(4, x0_ - 45), int((ya_ + yb_) / 2) + 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (40, 40, 40), 3, cv2.LINE_AA)
+                cv2.putText(dbg, str(c.row + 1), (max(4, x0_ - 45), int((ya_ + yb_) / 2) + 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 200, 0) if st == PRESENT else (0, 0, 230), 2, cv2.LINE_AA)
+    return dbg
+
+
+def render_column_preview(table, all_columns, col_idx, status_overrides=None, name_right=None):
+    """Render a compact side-by-side crop: student names on left + active attendance column on right.
+    Includes row numbers and live colored bounding boxes according to status_overrides.
+    """
+    if col_idx not in all_columns or not all_columns[col_idx]:
+        return None
+
+    annotated = render_debug_image(table, {col_idx: all_columns[col_idx]}, cols_to_scan=[col_idx],
+                                   status_overrides=status_overrides, highlight_col=col_idx)
+
+    H, W = table.shape[:2]
+    nr = name_right if name_right is not None else int(W * 0.35)
+    nr = max(50, min(W - 50, nr))
+
+    c_cells = all_columns[col_idx]
+    x0 = max(0, min(c.box[0] for c in c_cells) - 8)
+    x1 = min(W, max(c.box[2] for c in c_cells) + 8)
+
+    names_part = annotated[:, :nr]
+    col_part = annotated[:, x0:x1]
+
+    divider = np.full((H, 4, 3), (80, 80, 80), dtype=np.uint8)
+    preview = np.hstack([names_part, divider, col_part])
+    return preview
 
 
 # ----------------------------------------------------------------------------- built-in roll-number reader

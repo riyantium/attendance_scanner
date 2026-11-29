@@ -236,13 +236,15 @@ The image contains:
    - Columns are sessions labeled C1, C2, C3...
    - Classify EVERY single cell as one of:
      * "P"     -> Student signature, initial, checkmark, tick, or handwritten ink mark.
-     * "AB"    -> Handwritten absence mark such as 'AB', 'A.B', 'Ab', 'A'.
+     * "AB"    -> Handwritten absence mark such as 'AB', 'A.B', 'Ab', 'A', '-AB-', '- AB -', '-A-'.
      * "BLANK" -> Cell is empty or has only faint smudge / printed boundary line.
 
-Rules:
-1. Signatures usually take up significant space in the cell.
-2. AB marks are small, concise letter marks.
-3. If unsure between P and AB, output AB.
+CRITICAL RULES:
+1. Any cell containing "-AB-", "- AB -", "AB", "A.B", "Ab", or letters A and B with hyphens/dashes before or after is 100% an ABSENCE MARK ("AB"). It is NEVER a signature ("P"), even if drawn with horizontal dashes.
+2. Any cell written in RED INK is a teacher absence mark ("AB").
+3. Signatures ("P") are cursive names, handwritten script, initials, or multi-stroke student signatures.
+4. If a cell contains 'AB' or looks like an absence mark, ALWAYS classify as "AB".
+5. If unsure between P and AB, output "AB".
 
 Output MUST be a pure JSON object in this exact format:
 {

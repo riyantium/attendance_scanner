@@ -79,6 +79,9 @@ def scan_to_rows(img_bytes: bytes, expt: int | None, roster: pd.DataFrame, batch
         active_cols = [expt if expt is not None else 1]
     res.active_columns = active_cols
 
+    # Re-render debug image to reflect updated cell statuses
+    res.debug = scanner.render_debug_image(res.rectified, res.all_columns, cols_to_scan=res.active_columns)
+
 
     # ------------------------------------------------------------------ Roll-number matching
     keys = list(roster["key"])
