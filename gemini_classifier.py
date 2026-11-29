@@ -229,7 +229,8 @@ The image contains:
 1. Column Headers (at the top above each column labeled C1, C2...):
    Above each column is a photo crop of the column header where the lecture/session date is written by hand.
    - Read the handwritten date for each column if present (e.g. "23/07/2026", "23/07", "30/07", "01/10", etc.).
-   - If a column header is empty/blank or has no date, return null for that column's date.
+   - Return only the date handwritten in this column's own header. Ignore printed dates and dates from adjacent
+     columns. Preserve a missing year rather than guessing it. If there is no readable date, return null.
 
 2. Matrix of student attendance cells:
    - Rows are student rows labeled R1, R2, R3...
@@ -240,11 +241,12 @@ The image contains:
      * "BLANK" -> Cell is empty or has only faint smudge / printed boundary line.
 
 CRITICAL RULES:
-1. Any cell containing "-AB-", "- AB -", "AB", "A.B", "Ab", or letters A and B with hyphens/dashes before or after is 100% an ABSENCE MARK ("AB"). It is NEVER a signature ("P"), even if drawn with horizontal dashes.
-2. Any cell written in RED INK is a teacher absence mark ("AB").
+1. A standalone "AB", "A.B", or "Ab", including forms surrounded by strokes like "- AB -", is an absence mark.
+2. Red ink can indicate an absence mark. Use the shape of the mark to decide. Dates in headers are never attendance marks.
 3. Signatures ("P") are cursive names, handwritten script, initials, or multi-stroke student signatures.
-4. If a cell contains 'AB' or looks like an absence mark, ALWAYS classify as "AB".
-5. If unsure between P and AB, output "AB".
+4. For an ambiguous initial or short mark, compare it with other cells in the same row. Repeated signature shapes
+   across the row support "P". A distinct standalone absence mark supports "AB".
+5. If unsure about a cell, output "?" so the teacher can check it.
 
 Output MUST be a pure JSON object in this exact format:
 {
@@ -265,7 +267,7 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, header_crops: dict | No
     """Classify the entire table grid and read header dates in a SINGLE Gemini 2.0 Flash API call.
     crops_grid: {col_idx: [crop_row_0, crop_row_1, ...]}
     header_crops: {col_idx: header_crop}
-    Returns: {"grid": {col_idx: [(status, conf), ...]}, "dates": {col_idx: "DD/MM/YYYY" or None}} or None
+    Returns: {"grid": {col_idx: [(status_or_none, conf), ...]}, "dates": {col_idx: "DD/MM/YYYY" or None}} or None
     """
     if not _SDK_OK or not api_key:
         return None
@@ -292,7 +294,7 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, header_crops: dict | No
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0.0,
-                    max_output_tokens=3500,
+                    max_output_tokens=8192,
                 ),
             )
             raw = response.text or ""
@@ -316,14 +318,16 @@ def classify_grid_gemini(crops_grid: dict, api_key: str, header_crops: dict | No
             result_by_col = {c: [] for c in col_keys}
             for r_i in range(1, n_rows + 1):
                 r_key = f"R{r_i}"
-                r_data = grid_data.get(r_key, {}) if isinstance(grid_data, dict) else {}
+                r_data = grid_data.get(r_key) if isinstance(grid_data, dict) else None
+                if not isinstance(r_data, dict):
+                    r_data = {}
                 for c_num in col_keys:
                     c_key = f"C{c_num}"
-                    st_val = str(r_data.get(c_key, "BLANK")).upper().strip()
+                    st_val = str(r_data.get(c_key, "")).upper().strip()
                     if st_val not in ("P", "AB", "BLANK"):
-                        st_val = "BLANK"
-                    conf = 0.95 if st_val in ("P", "AB") else 0.85
-                    result_by_col[c_num].append((st_val, conf))
+                        result_by_col[c_num].append((None, 0.0))
+                    else:
+                        result_by_col[c_num].append((st_val, 0.95))
 
             return {"grid": result_by_col, "dates": dates_by_col}
 

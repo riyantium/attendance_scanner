@@ -629,10 +629,10 @@ def refine_with_sheet_context(cells, features):
     for i in inked:
         c = cells[i]
         _, ink_ratio, span_x, red = features[i]
-        # Red ink mark is almost certainly an absence mark made by teacher/examiner
+        # Red ink suggests an absence, with low confidence until the mark is read.
         if red >= 0.12:
             c.status = ABSENT
-            c.confidence = 0.95
+            c.confidence = 0.70
 
     solid = [features[i][1] for i in inked if cells[i].status == PRESENT and cells[i].confidence >= 0.8]
     if len(solid) < 4:
@@ -821,9 +821,11 @@ def scan_sheet(img, expt_no: int | None = None, n_students: int | None = None, l
         first_top = bands[0][0]
         y_top_first = int(_line_y(first_top, (x0 + x1) / 2))
         hx0 = max(0, int(at(x0, y_top_first)))
-        hx1 = min(Wt, int(at(x1, y_top_first)))
+        header_right = xs[2 * c_idx] if layout == "practical" else x1
+        hx1 = min(Wt, int(at(header_right, y_top_first)))
         if y_top_first > 10 and hx1 > hx0:
-            header_crops[c_idx] = table[0:y_top_first, hx0:hx1]
+            header_top = max(0, y_top_first - int(4 * P))
+            header_crops[c_idx] = table[header_top:y_top_first, hx0:hx1]
         else:
             header_crops[c_idx] = None
 

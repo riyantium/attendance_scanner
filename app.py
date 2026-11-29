@@ -1,6 +1,6 @@
 """Attendance scanner - ERP module for faculty.
 
-Flow: 1) choose date / session / class (+ batch for practicals) and upload the signed sheet
+Flow: 1) choose session / class (+ batch for practicals) and upload the signed sheet
       2) scanner marks Present / Absent (AB or blank = absent)
       3) faculty reviews every doubtful row (and can edit any row)
       4) confirm -> download CSV (ERP import format)
@@ -148,35 +148,31 @@ def row_strip(res, cell):
     return cv2.cvtColor(np.hstack([left, gap, sig]), cv2.COLOR_BGR2RGB)
 
 
-def build_dashboard(res, df, roster, offset=0, page=1, date=None, col_dates=None):
+def build_dashboard(res, df, roster, page):
     """One row per student cell on one sheet page. Index is unique cell identifier (page_col_row)."""
     t = res.rectified
     lab = roster.set_index("key")["label"]
     rows, idx = [], []
-    col_dates = col_dates or getattr(res, "column_dates", {})
-    default_d = date.strftime("%d/%m/%Y") if date else "—"
 
-    for _, r in df.iterrows():
-        c_num = int(r.col) if hasattr(r, "col") and pd.notna(r.col) else 1
-        col_cells = res.all_columns.get(c_num, res.cells)
-        cell = next((c for c in col_cells if c.row == r.i), None)
-        if cell is None:
-            continue
-        x0, ya, x1, yb = cell.box
-        lx0, lya, lx1, lyb = cell.left_box or (0, ya, res.name_right, yb)
+    cells = {(col, cell.row): cell for col, column in res.all_columns.items() for cell in column}
+    row_examples = {row: cell for (_, row), cell in cells.items()}
+    for r in df.itertuples():
+        c_num = int(r.col)
+        cell = cells.get((c_num, r.i))
+        example = cell or row_examples[r.i]
+        _, ya, _, yb = example.box
+        left_box = example.left_box or (0, ya, res.name_right, yb)
         flagged = bool(r.reason)
-        date_str = col_dates.get(c_num) or getattr(r, "date", None) or default_d
         cell_id = f"p{page}_c{c_num}_r{int(r.i)}"
 
         rows.append({
             "cell_id": cell_id,
             "page": page,
             "col_idx": c_num,
-            "col": str(date_str) if date_str else f"Col {c_num}",
             "sr": int(r.i) + 1,
-            "sheet": img_uri(crop_rgb(t, lx0, lya, lx1, lyb)),
+            "sheet": img_uri(crop_rgb(t, *left_box)),
             "student": lab.get(r.key) if r.key else None,
-            "cell": img_uri(crop_rgb(t, x0, ya, x1, yb)),
+            "cell": img_uri(crop_rgb(t, *cell.box)) if cell else None,
             "scanner": f"{r.auto} · {r.conf:.0%}",
             "check": r.reason if flagged else "confident",
             "flagged": flagged,
@@ -189,88 +185,46 @@ def build_dashboard(res, df, roster, offset=0, page=1, date=None, col_dates=None
     return pd.DataFrame(rows, index=idx)
 
 
-def build_output(full, meta, roster, extras, scan_pages=None, col_dates=None) -> pd.DataFrame:
-    by_label = roster.set_index("label")
-    col_dates = col_dates or {}
-    rows = []
-
-    # If all_columns exists in scan_pages, build multi-column output for active columns only
-    if scan_pages and any(p["res"].all_columns for p in scan_pages):
-        for p_idx, p in enumerate(scan_pages, 1):
-            res = p["res"]
-            offset = p["offset"]
-            active_cols = getattr(res, "active_columns", sorted(list(res.all_columns.keys())))
-            for col_idx in active_cols:
-                cells = res.all_columns.get(col_idx, [])
-                date_for_col = col_dates.get(col_idx) or getattr(res, "column_dates", {}).get(col_idx) or str(meta["date"])
-                for c in cells:
-                    cell_id = f"p{p_idx}_c{col_idx}_r{c.row}"
-                    if cell_id in full.index:
-                        st_val = full.loc[cell_id, "status"]
-                        student_label = full.loc[cell_id, "student"]
-                    else:
-                        st_val = "Present" if c.status == "P" else "Absent"
-                        matches = full[full["sr"] == (c.row + 1)]
-                        student_label = matches["student"].iloc[0] if len(matches) else None
-
-                    if pd.notna(student_label) and student_label in by_label.index:
-                        s = by_label.loc[student_label]
-                        rows.append(dict(
-                            date=str(date_for_col),
-                            session=meta["session"],
-                            course=meta["course"],
-                            class_name=meta["class_name"],
-                            batch=meta["batch"] or "",
-                            lecture=f"Col {col_idx}",
-                            roll_no=s.roll_no,
-                            name=s["name"],
-                            status="P" if st_val == "Present" else "A"
-                        ))
-    else:
-        for _, r in full.iterrows():
-            if pd.notna(r["student"]) and r["student"] in by_label.index:
-                s = by_label.loc[r["student"]]
-                rows.append(dict(date=str(meta["date"]), session=meta["session"], course=meta["course"],
-                                 class_name=meta["class_name"], batch=meta["batch"] or "", lecture=str(meta["lecture"]),
-                                 roll_no=s.roll_no, name=s["name"], status="P" if r["status"] == "Present" else "A"))
-
-    for label, status in extras.items():
-        if label in by_label.index:
-            s = by_label.loc[label]
-            rows.append(dict(date=str(meta["date"]), session=meta["session"], course=meta["course"],
-                             class_name=meta["class_name"], batch=meta["batch"] or "", lecture=str(meta["lecture"]),
-                             roll_no=s.roll_no, name=s["name"], status="P" if status == "Present" else "A"))
-
-    out = pd.DataFrame(rows)
-    return out.sort_values(["roll_no", "lecture"]).reset_index(drop=True)
-
-
-def build_register(out: pd.DataFrame, all_sessions: list | None = None) -> pd.DataFrame:
-    """Convert long-format attendance rows into a traditional wide register with real dates as columns."""
-    students = out[["roll_no", "name"]].drop_duplicates().sort_values("roll_no").reset_index(drop=True)
-
-    def col_label(row):
-        raw_d = str(row["date"]).strip()
+def session_date(value):
+    """Return an ISO date for a complete, valid session date."""
+    for fmt in ("%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d"):
         try:
-            d = pd.to_datetime(raw_d, format="mixed").strftime("%d/%m")
-        except Exception:
-            try:
-                d = pd.to_datetime(raw_d, dayfirst=True).strftime("%d/%m")
-            except Exception:
-                d = raw_d if raw_d and raw_d != "None" else ""
-        sess = "L" if row["session"] == "Lecture" else "P"
-        lec = row.get("lecture", "")
-        return f"{d} {sess}" if d else f"{sess}{lec}"
+            return dt.datetime.strptime(str(value).strip(), fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
 
-    out = out.copy()
-    out["_col"] = out.apply(col_label, axis=1)
-    pivot = out.pivot_table(index="roll_no", columns="_col", values="status", aggfunc="first")
-    # Preserve order of appearance in out
-    col_order = []
-    for c in out["_col"]:
-        if c not in col_order:
-            col_order.append(c)
-    pivot = pivot.reindex(col_order, axis=1)
+
+def build_output(full, meta, roster, extras, col_dates) -> pd.DataFrame:
+    by_label = roster.set_index("label")
+    rows = []
+    entries = [(r.col_idx, r.student, r.status) for r in full.itertuples()]
+    scanned = {(col, label) for col, label, _ in entries}
+    entries.extend((col, label, status) for (col, label), status in extras.items()
+                   if (col, label) not in scanned)
+    for col, label, status in entries:
+        if pd.notna(label) and label in by_label.index:
+            student = by_label.loc[label]
+            rows.append(dict(date=session_date(col_dates.get(col)), session=meta["session"],
+                             course=meta["course"], class_name=meta["class_name"],
+                             batch=meta["batch"] or "", lecture=f"Col {col}",
+                             roll_no=student.roll_no, name=student["name"],
+                             status="P" if status == "Present" else "A"))
+    return pd.DataFrame(rows).sort_values(["roll_no"], kind="stable").reset_index(drop=True)
+
+
+def build_register(out: pd.DataFrame) -> pd.DataFrame:
+    """Build a register with one column per scanned session, including same-day sessions."""
+    students = out[["roll_no", "name"]].drop_duplicates().sort_values("roll_no").reset_index(drop=True)
+    sessions = out[["lecture", "date", "session"]].drop_duplicates().copy()
+    sessions["column_number"] = sessions["lecture"].str.split().str[-1].astype(int)
+    sessions = sessions.sort_values("column_number")
+    dates = pd.to_datetime(sessions["date"]).dt.strftime("%d/%m")
+    kinds = sessions["session"].map({"Lecture": "L", "Practical": "P"})
+    labels = dates + " " + kinds
+    sessions["label"] = labels.where(~labels.duplicated(keep=False), labels + " (" + sessions["lecture"] + ")")
+    out = out.merge(sessions[["lecture", "date", "session", "label"]], on=["lecture", "date", "session"])
+    pivot = out.pivot(index="roll_no", columns="label", values="status").reindex(columns=sessions["label"])
 
     reg = students.merge(pivot.reset_index(), on="roll_no", how="left")
     att_cols = [c for c in reg.columns if c not in ("roll_no", "name")]
@@ -360,9 +314,11 @@ def build_register_xlsx(reg: pd.DataFrame, meta: dict) -> bytes:
     return buf.getvalue()
 
 
-def csv_name(meta, suffix=""):
+def csv_name(meta, col_dates, suffix=""):
     b = f"_{meta['batch']}" if meta["batch"] else ""
-    return f"attendance_{meta['course']}_{meta['class_name'].replace(' · ', '-')}{b}_L{meta['lecture']}_{meta['date']}{suffix}.csv"
+    dates = sorted({session_date(value) for value in col_dates.values()} - {None})
+    date_label = dates[0] if len(dates) == 1 else f"{dates[0]}_to_{dates[-1]}"
+    return f"attendance_{meta['course']}_{meta['class_name'].replace(' · ', '-')}{b}_L{meta['lecture']}_{date_label}{suffix}.csv"
 
 
 def editor(df, key, **kw):
@@ -394,7 +350,7 @@ for k, v in {"stage": "setup", "scan": None, "full": None, "meta": None, "extras
 
 
 def reset():
-    for k in [k for k in st.session_state if k.startswith(("dash_", "ex_", "d_in_"))]:
+    for k in [k for k in st.session_state if k.startswith(("dash_", "ex_", "d_edit_", "d_in_", "session_column", "selected_col"))]:
         del st.session_state[k]
     st.session_state.update(stage="setup", scan=None, full=None, meta=None, extras={}, ver=0,
                             dash_key=None, dash_base=None, info=None, col_dates={})
@@ -411,8 +367,7 @@ if st.session_state.stage == "setup":
                            help="Lecture = theory sheet (10 date columns). Practical = practical sheet (5 Expt columns).")
         layout = "theory" if session == "Lecture" else "practical"
         n_cols = scanner.LAYOUTS[layout]
-        c1, c2, c3 = st.columns(3)
-        date = c1.date_input("Date", dt.date.today(), format="DD/MM/YYYY")
+        c2, c3 = st.columns(2)
         course = c2.selectbox("Course / subject", LECTURE_COURSES if session == "Lecture" else PRACTICAL_COURSES,
                               key=f"course_{session}")
         col_options = ["All Columns (Recommended)"] + list(range(1, n_cols + 1))
@@ -470,9 +425,9 @@ if st.session_state.stage == "setup":
             thumbs[k % len(thumbs)].image(f, caption=f"Page {k + 1}: {getattr(f, 'name', '')}", width="stretch")
         st.info(f"Reading **{len(files)} {session.lower()} sheet page(s)** ({n_cols} attendance columns each). "
                 "A student is marked **Absent** when the cell has an **AB** mark in any ink, or is left **blank**; "
-                "otherwise Present. You will review every student before anything is saved.")
+                "otherwise Present. Only uncertain cells are flagged for review.")
         if st.button(f"Scan & auto-mark {len(files)} page(s)" if len(files) > 1 else "Scan & auto-mark", type="primary"):
-            pages, failed, frames, offset = [], [], [], 0
+            pages, failed = [], []
             for f in files:
                 name = getattr(f, "name", "page")
                 expt_arg = None if str(lecture).startswith("All") else int(lecture)
@@ -483,21 +438,30 @@ if st.session_state.stage == "setup":
                 if df is None:
                     failed.append((name, " ".join(res.warnings) or "Couldn't find the attendance table in this photo."))
                     continue
-                frames.append(build_dashboard(res, df, roster, offset, len(pages) + 1, date=date, col_dates=getattr(res, "column_dates", {})))
-                pages.append(dict(res=res, info=info, name=name, offset=offset, n=len(df)))
-                offset += len(df)
-            if not frames:
+                pages.append(dict(res=res, info=info, name=name, page_no=len(pages) + 1, rows=df))
+            if not pages:
                 for name, msg in failed:
                     st.error(f"**{name}**: {msg}")
             else:
-                all_col_dates = {}
-                for p in pages:
-                    all_col_dates.update(getattr(p["res"], "column_dates", {}))
-                st.session_state.col_dates = all_col_dates
+                active = sorted({col for page in pages for col in page["res"].active_columns})
+                if not active:
+                    st.error("No session dates or attendance marks were detected. Retake the photos or select a column to scan.")
+                    st.stop()
+                col_dates = {}
+                for col in active:
+                    detected = {session_date(page["res"].column_dates.get(col)) for page in pages} - {None}
+                    if len(detected) == 1:
+                        col_dates[col] = dt.date.fromisoformat(detected.pop()).strftime("%d/%m/%Y")
+                frames = []
+                for page in pages:
+                    rows = page.pop("rows")
+                    rows = rows[rows["col"].isin(active)]
+                    frames.append(build_dashboard(page["res"], rows, roster, page["page_no"]))
+                st.session_state.col_dates = col_dates
                 st.session_state.scan = dict(pages=pages, failed=failed)
                 st.session_state.full = pd.concat(frames)
                 st.session_state.meta = dict(session=session, course=course, class_name=class_name,
-                                             batch=batch, lecture=lecture, date=date, layout=layout)
+                                             batch=batch, lecture=lecture, layout=layout)
                 st.session_state.ver += 1
                 st.session_state.stage = "review"
                 st.rerun()
@@ -510,7 +474,7 @@ elif st.session_state.stage == "review":
     is_all_cols = str(meta.get("lecture", "")).startswith("All")
     b = f" · Batch {meta['batch']}" if meta["batch"] else ""
     col_label = "All Columns" if is_all_cols else f"Column {meta['lecture']}"
-    st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · {col_label} · {meta['date']:%d %b %Y}")
+    st.subheader(f"Review · {meta['course']} · {meta['class_name']}{b} · {col_label}")
 
     def show_img(img_bgr, caption=""):
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
@@ -518,22 +482,6 @@ elif st.session_state.stage == "review":
             st.image(img_rgb, caption=caption, width="stretch")
         except TypeError:
             st.image(img_rgb, caption=caption, use_container_width=True)
-
-    def _get_page_debug_image(p, full_df, highlight_col=None):
-        res = p["res"]
-        page_rows = full_df[full_df["page"] == p.get("page_no", 1)] if "page" in full_df.columns else full_df
-        status_overrides = {}
-        for _, r in page_rows.iterrows():
-            try:
-                c_i = int(r["col_idx"])
-                r_i = int(r["sr"]) - 1
-                status_overrides[(c_i, r_i)] = r["status"]
-            except (ValueError, KeyError):
-                pass
-        return scanner.render_debug_image(res.rectified, res.all_columns,
-                                          cols_to_scan=getattr(res, "active_columns", None),
-                                          status_overrides=status_overrides,
-                                          highlight_col=highlight_col)
 
     def _get_col_preview_image(p, col_idx, full_df):
         res = p["res"]
@@ -576,7 +524,7 @@ elif st.session_state.stage == "review":
     # Show which classifier was used
     classifiers = list({p["info"].get("classifier", "random_forest") for p in pages})
     if any("gemini" in c for c in classifiers):
-        st.success("🤖 **Gemini Vision** classified the attendance cells — expect higher accuracy.")
+        st.success("🤖 **Gemini Vision** classified the attendance cells.")
 
     # ---- Image quality warning: too many low-confidence / unmatched rows signals a bad photo
     low_conf_rows = full["check"].str.contains("low confidence", na=False).sum()
@@ -603,17 +551,8 @@ elif st.session_state.stage == "review":
                            f"**batch {top}**. The students below follow the sheet. Start over if you picked the wrong batch.")
 
     # ---- Session Dates & Column Tabs
-    all_active_cols = sorted(list({c for p in pages for c in getattr(p["res"], "active_columns", [])}))
-    if not all_active_cols:
-        all_active_cols = [1]
-
-    if "col_dates" not in st.session_state or not st.session_state.col_dates:
-        detected_d = {}
-        for p in pages:
-            detected_d.update(getattr(p["res"], "column_dates", {}))
-        if 1 not in detected_d or not detected_d[1]:
-            detected_d[1] = meta["date"].strftime("%d/%m/%Y")
-        st.session_state.col_dates = detected_d
+    all_active_cols = sorted(full["col_idx"].unique())
+    col_dates = st.session_state.col_dates
 
     # Choose which column / lecture date to review (one column at a time)
     if "selected_col" not in st.session_state or st.session_state.selected_col not in all_active_cols:
@@ -621,12 +560,12 @@ elif st.session_state.stage == "review":
 
     with st.container(border=True):
         c_tabs, c_edit = st.columns([3.5, 1.5])
-        col_labels = {c: f"📅 {st.session_state.col_dates.get(c, f'Col {c}')} (Col {c})" for c in all_active_cols}
+        col_labels = {c: f"{col_dates[c]} (Col {c})" if col_dates.get(c) else f"Col {c} (date needed)" for c in all_active_cols}
         selected_col = c_tabs.radio("Lecture / Session Date to Review",
                                     all_active_cols,
                                     index=all_active_cols.index(st.session_state.selected_col),
                                     format_func=lambda c: col_labels[c],
-                                    horizontal=True)
+                                    horizontal=True, key="session_column")
         st.session_state.selected_col = selected_col
 
         # Allow editing the date for this selected column
@@ -634,54 +573,9 @@ elif st.session_state.stage == "review":
         new_d_val = c_edit.text_input(f"Edit Date for Col {selected_col}", value=cur_d_val, key=f"d_edit_{selected_col}")
         if new_d_val != cur_d_val:
             st.session_state.col_dates[selected_col] = new_d_val
-            full.loc[full["col_idx"] == selected_col, "col"] = new_d_val
-            st.session_state.full = full
             st.rerun()
 
-    # ---- Quick Absentee Glance for this selected date
-    col_full = full[full["col_idx"] == selected_col]
-    absent_names = col_full[col_full["status"] == "Absent"]["student"].dropna().tolist()
-    sel_date_str = st.session_state.col_dates.get(selected_col, f"Col {selected_col}")
-    if absent_names:
-        short_names = [s.split("·")[-1].strip() if "·" in s else s for s in absent_names]
-        st.info(f"📋 **Marked Absent on {sel_date_str} ({len(absent_names)} student{'s' if len(absent_names)>1 else ''}):** " +
-                ", ".join(f"**{name}**" for name in short_names) +
-                " — *If any of these actually signed, flip their status to Present below.*")
-    else:
-        st.success(f"✅ All students are marked **Present** on {sel_date_str}.")
-
-    # ---- Visual Sheet Verification & Error Correction on Image
-    with st.expander(f"🖼️ Scanned Sheet Image & Visual Corrections for {sel_date_str} (Click to view / correct)", expanded=True):
-        v_img_col, v_act_col = st.columns([2.0, 1.8])
-        with v_img_col:
-            preview_img = _get_col_preview_image(pages[0], selected_col, full)
-            if preview_img is not None:
-                show_img(preview_img, caption=f"Page 1: Column {selected_col} ({sel_date_str}) — Green=Present, Red=Absent")
-            else:
-                show_img(_get_page_debug_image(pages[0], full, selected_col), caption=f"Page 1 for {sel_date_str}")
-
-        with v_act_col:
-            st.markdown("##### ✏️ Correct Errors on Image")
-            st.caption("Spot a box that is green but should be red (Absent), or red but should be green (Present)? "
-                       "Pick the row number and flip it instantly.")
-            col_rows_data = full[full["col_idx"] == selected_col].sort_values("sr")
-            row_options = [
-                f"Row #{r['sr']}: {r['student'].split('·')[-1].strip() if pd.notna(r['student']) else '(unassigned)'}  [{r['status']}]"
-                for _, r in col_rows_data.iterrows()
-            ]
-            row_map = {opt: r["sr"] for opt, (_, r) in zip(row_options, col_rows_data.iterrows())}
-            if row_options:
-                chosen_opt = st.selectbox("Select Row from image:", row_options, key=f"sel_row_{selected_col}")
-                target_sr = row_map[chosen_opt]
-                cur_st = full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "status"].values[0]
-                opp_st = "Absent" if cur_st == "Present" else "Present"
-                if st.button(f"⇄ Flip Row #{target_sr} to {opp_st.upper()}", type="primary", key=f"btn_flip_{selected_col}_{target_sr}"):
-                    full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "status"] = opp_st
-                    full.loc[(full["col_idx"] == selected_col) & (full["sr"] == target_sr), "reviewed"] = True
-                    st.session_state.full = full
-                    st.session_state.ver += 1
-                    st.rerun()
-
+    sel_date_str = col_dates.get(selected_col) or f"Col {selected_col}"
     # ---- summary (filled in *after* the table below, so it always reflects the latest edits)
     summary = st.container()
 
@@ -689,7 +583,9 @@ elif st.session_state.stage == "review":
     t1, t2, t3 = st.columns([2.8, 1.3, 1.3])
     view = t1.radio("Show", ["Needs checking", "All students", "Absent", "Present"], horizontal=True,
                     label_visibility="collapsed")
-    if t2.button("✓ Mark flagged reviewed"):
+    col_mask = full["col_idx"] == selected_col
+    pending = col_mask & full["flagged"] & ~full["reviewed"]
+    if t2.button("✓ Mark flagged reviewed", disabled=not pending.any()):
         full.loc[(full["col_idx"] == selected_col) & full["flagged"], "reviewed"] = True
         st.session_state.ver += 1
         st.rerun()
@@ -701,8 +597,8 @@ elif st.session_state.stage == "review":
 
     # ---- dashboard for selected column
     dkey = f"dash_{st.session_state.ver}_c{selected_col}_{view}"
-    col_mask = (full["col_idx"] == selected_col)
     if st.session_state.dash_key != dkey:
+        st.session_state.pop(dkey, None)
         sel = {
             "All students": col_mask.values,
             "Needs checking": (col_mask & full["flagged"]).values,
@@ -733,7 +629,12 @@ elif st.session_state.stage == "review":
         })
     for c in ("student", "status", "reviewed"):                  # write the faculty's edits back to the full table
         full.loc[edited.index, c] = edited[c].values
+    changed_students = edited[edited["student"].fillna("") != base["student"].fillna("")]
+    for cell_id, row in changed_students.iterrows():
+        physical_row = (full["page"] == full.at[cell_id, "page"]) & (full["sr"] == row["sr"])
+        full.loc[physical_row, "student"] = row["student"]
     st.session_state.full = full
+    col_full = full[col_mask]
     n_pend = int((full["flagged"] & ~full["reviewed"]).sum())
     n_pend_col = int((col_full["flagged"] & ~col_full["reviewed"]).sum())
     with summary:
@@ -750,25 +651,41 @@ elif st.session_state.stage == "review":
     st.caption("Click a **Status** cell to switch Present / Absent. Click a column header to sort. "
                "Doubtful rows are listed in **Needs checking**.")
 
-    with st.expander("Full sheet(s) as scanned (green = present, red = absent, grey = blank)"):
-        for k, p in enumerate(pages, 1):
-            show_img(_get_page_debug_image(p, full, highlight_col=selected_col), caption=f"Page {k}: {p['name']}")
+    with st.expander(f"Scanned sheet for {sel_date_str}"):
+        for k, page in enumerate(pages, 1):
+            preview = _get_col_preview_image(page, selected_col, full)
+            if preview is not None:
+                show_img(preview, caption=f"Page {k}: {page['name']}")
 
     with st.expander("Students not on the printed list (e.g. written by hand)"):
-        used = set(full["student"].dropna())
-        extra = st.multiselect("Add students", [x for x in roster["label"] if x not in used])
-        st.session_state.extras = {x: st.radio(x, ["Present", "Absent"], key=f"ex_{x}", horizontal=True) for x in extra}
+        used = set(col_full["student"].dropna())
+        extras = st.session_state.extras
+        extra = st.multiselect("Add students for this session", [x for x in roster["label"] if x not in used],
+                               default=[label for col, label in extras if col == selected_col and label not in used],
+                               key=f"ex_students_{selected_col}")
+        previous = dict(extras)
+        for key in list(extras):
+            if key[0] == selected_col:
+                del extras[key]
+        for label in extra:
+            key = selected_col, label
+            extras[key] = st.radio(label, ["Present", "Absent"],
+                                   index=int(previous.get(key) == "Absent"),
+                                   key=f"ex_{selected_col}_{label}", horizontal=True)
 
     # ---- confirm
-    dupes = full[full["student"].notna() & full.duplicated(subset=["page", "col_idx", "student"], keep=False)]
+    dupes = full[full["student"].notna() & full.duplicated(subset=["col_idx", "student"], keep=False)]
     unassigned = full["student"].isna()
     st.divider()
     if len(dupes):
-        st.error("The same student is on more than one row on the same page/date: " + ", ".join(sorted(set(dupes["student"]))) +
+        st.error("The same student is on more than one row in the same session: " + ", ".join(sorted(set(dupes["student"]))) +
                  ". Change the Student of one of them.")
     if unassigned.any():
         st.error(f"{int(unassigned.sum())} row(s) have no student chosen.")
-    blocked = bool(len(dupes) or unassigned.any() or n_pend)
+    missing_dates = [f"Col {col}" for col in all_active_cols if not session_date(col_dates.get(col))]
+    if missing_dates:
+        st.warning("Enter a valid session date (DD/MM/YYYY) for " + ", ".join(missing_dates) + ".")
+    blocked = bool(len(dupes) or unassigned.any() or n_pend or missing_dates)
     if n_pend:
         st.caption(f"Tick **Reviewed** on the {n_pend} remaining doubtful row(s) to enable Confirm.")
     b1, b2, b3, _ = st.columns([1.3, 1.3, 1.3, 2])
@@ -776,8 +693,8 @@ elif st.session_state.stage == "review":
         st.session_state.stage = "done"
         st.rerun()
     if not blocked:
-        b2.download_button("⬇ Draft CSV", build_output(full, meta, roster, st.session_state.extras, pages, st.session_state.get("col_dates"))
-                           .to_csv(index=False).encode(), file_name=csv_name(meta, "_DRAFT"), mime="text/csv")
+        b2.download_button("⬇ Draft CSV", build_output(full, meta, roster, st.session_state.extras, st.session_state.col_dates)
+                           .to_csv(index=False).encode(), file_name=csv_name(meta, st.session_state.col_dates, "_DRAFT"), mime="text/csv")
     if b3.button("↩ Start over"):
         reset()
         st.rerun()
@@ -786,35 +703,15 @@ elif st.session_state.stage == "review":
 else:
     full, meta, pages = st.session_state.full, st.session_state.meta, st.session_state.scan["pages"]
     changed = full[full["status"] != full["auto"]]
-    out = build_output(full, meta, roster, st.session_state.extras, pages, st.session_state.get("col_dates"))
+    out = build_output(full, meta, roster, st.session_state.extras, st.session_state.col_dates)
     n_p, n_a = int((out.status == "P").sum()), int((out.status == "A").sum())
     st.success(f"Attendance confirmed: {n_p} present, {n_a} absent. You corrected {len(changed)} row(s) the scanner got wrong.")
 
     # ---- Register (wide format) ------------------------------------------------
     reg = build_register(out)
-    att_cols = [c for c in reg.columns if c not in ("Roll No", "Name", "Total Present", "Total Absent", "Attendance %")]
-
     st.subheader("📋 Attendance Register")
-    st.caption("Traditional register view — green = Present, red = Absent. "
-               "You can double-click any cell below to change P/A if needed before downloading.")
-
-    col_cfg = {
-        "Roll No": st.column_config.TextColumn("Roll No", disabled=True),
-        "Name": st.column_config.TextColumn("Name", disabled=True),
-        "Total Present": st.column_config.NumberColumn("Total Present", disabled=True),
-        "Total Absent": st.column_config.NumberColumn("Total Absent", disabled=True),
-        "Attendance %": st.column_config.TextColumn("Attendance %", disabled=True),
-    }
-    for c in att_cols:
-        col_cfg[c] = st.column_config.SelectboxColumn(c, options=["P", "A"], required=True)
-
-    edited_reg = editor(reg, "reg_editor", column_config=col_cfg, hide_index=True)
-    if not edited_reg.equals(reg):
-        reg = edited_reg.copy()
-        reg["Total Present"] = (reg[att_cols] == "P").sum(axis=1)
-        reg["Total Absent"] = (reg[att_cols] == "A").sum(axis=1)
-        tot = reg["Total Present"] + reg["Total Absent"]
-        reg["Attendance %"] = (reg["Total Present"] / tot.replace(0, np.nan) * 100).round(1).astype(str) + "%"
+    st.caption(f"{len(reg)} students · P = Present · A = Absent")
+    st.dataframe(reg, hide_index=True, width="stretch", height=min(800, 38 + 35 * len(reg)))
 
     # ---- Download buttons -------------------------------------------------------
     st.subheader("⬇ Download")
@@ -825,7 +722,7 @@ else:
         xlsx_bytes = build_register_xlsx(reg, meta)
         d1.download_button("📊 Excel Register (.xlsx)",
                            xlsx_bytes,
-                           file_name=csv_name(meta, "_register") .replace(".csv", ".xlsx"),
+                           file_name=csv_name(meta, st.session_state.col_dates, "_register") .replace(".csv", ".xlsx"),
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            type="primary",
                            help="Colour-coded wide register: one column per lecture, green=P, red=A, % summary")
@@ -835,14 +732,14 @@ else:
     # 2. Wide register CSV
     d2.download_button("📋 Register CSV (wide)",
                        reg.to_csv(index=False).encode("utf-8-sig"),
-                       file_name=csv_name(meta, "_register"),
+                       file_name=csv_name(meta, st.session_state.col_dates, "_register"),
                        mime="text/csv",
                        help="Same wide register layout, plain CSV (opens in Excel without colours)")
 
     # 3. Raw long-format CSV (original, for ERP import)
     d3.download_button("📄 Raw CSV (ERP import)",
                        out.to_csv(index=False).encode(),
-                       file_name=csv_name(meta),
+                       file_name=csv_name(meta, st.session_state.col_dates),
                        mime="text/csv",
                        help="Original long format: one row per student per session — use this for ERP bulk import")
 
@@ -861,8 +758,8 @@ else:
                 res = p["res"]
                 t = res.rectified
                 paper = float(np.percentile(cv2.cvtColor(t, cv2.COLOR_BGR2GRAY), 70))
-                for cell in res.cells:
-                    gi = p["offset"] + cell.row
+                for col, cell in ((col, cell) for col, cells in res.all_columns.items() for cell in cells):
+                    gi = f"p{p['page_no']}_c{col}_r{cell.row}"
                     if gi not in full.index:
                         continue
                     x0, ya, x1, yb = cell.box
@@ -870,8 +767,9 @@ else:
                     f, ink, *_ = scanner.cell_features(t[ya + iy:yb - iy, x0 + ix:x1 - ix], paper)
                     if ink >= 0.02:
                         wr.writerow(list(f) + ["P" if full.loc[gi, "status"] == "Present" else "AB"])
-                keys_rows = [lab_key.get(full.loc[p["offset"] + c.row, "student"]) if p["offset"] + c.row in full.index else None
-                             for c in res.cells]
+                labels_by_row = (full[full["page"] == p["page_no"]]
+                                 .drop_duplicates("sr").set_index("sr")["student"])
+                keys_rows = [lab_key.get(labels_by_row.get(c.row + 1)) for c in res.cells]
                 Xd, yd = scanner.digit_training_samples(res, keys_rows)
                 if len(yd):
                     fbd = ROOT / "feedback_digits.npz"
